@@ -204,7 +204,7 @@ const RANK_WHOLE_WORDS = 2000;
 const RANK_WORD_START = 3000;
 
 /** OCM categories the live `/referencedata` response carries, mapped to this server's slugs. */
-const LIVE_CATEGORY_KEYS: Record<ReferenceCategory, string> = {
+export const LIVE_CATEGORY_KEYS: Record<ReferenceCategory, string> = {
   connectiontypes: 'ConnectionTypes',
   operators: 'Operators',
   usagetypes: 'UsageTypes',

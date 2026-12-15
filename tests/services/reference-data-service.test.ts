@@ -24,7 +24,7 @@ const {
   resetReferenceDataService,
 } = await import('@/services/reference-data/reference-data-service.js');
 const { lookupReference } = await import('@/mcp-server/tools/definitions/lookup-reference.tool.js');
-const { createMockContext } = await import('@cyanheads/mcp-ts-core/testing');
+const { createMockContext, runToolContract } = await import('@cyanheads/mcp-ts-core/testing');
 const { jsonResponse } = await import('../fixtures/ocm.js');
 
 const bundledConfig = {
@@ -54,6 +54,24 @@ afterEach(() => {
 });
 
 describe('ReferenceDataService', () => {
+  it('reports the bundle on both surfaces after an incomplete refresh', async () => {
+    fetchWithTimeout.mockResolvedValue(jsonResponse({ Operators: liveReferenceData.Operators }));
+    await initReferenceDataService({ ...bundledConfig, referenceRefresh: true });
+    const result = await runToolContract(lookupReference, {
+      category: 'operators',
+      query: 'ChargePoint',
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      source: 'bundled',
+      snapshotDate: REFERENCE_SNAPSHOT_DATE,
+      matches: [{ id: 5, title: 'ChargePoint' }],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain(`Reference data: bundled (captured ${REFERENCE_SNAPSHOT_DATE})`);
+    expect(text).toContain('- 5 — ChargePoint');
+  });
+
   it('loads the bundled snapshot without touching the network', async () => {
     const service = new ReferenceDataService(bundledConfig);
     await service.setup();
@@ -421,7 +439,7 @@ describe('ReferenceDataService non-Latin titles', () => {
     ['РусГидро', 3592],
     ['Гидро', 3592], // Cyrillic CamelCase: Рус·Гидро
     ['Энтерпрайз', 3362], // Авто·Энтерпрайз
-    ['تسلا', 3980],
+    ['شارژ اپ', 3980],
   ] as const)('resolves %j to operator %i first', (query, id) => {
     expect(ids(query)[0]).toBe(id);
   });
@@ -437,7 +455,7 @@ describe('ReferenceDataService non-Latin titles', () => {
   });
 
   it('starts no sub-word inside a caseless or single-case run', () => {
-    expect(ids('سلا')).not.toContain(3980); // inside تسلا (Arabic script has no case)
+    expect(ids('ارژ')).not.toContain(3980); // inside شارژ (Arabic script has no case)
     expect(ids('идро')).not.toContain(3592); // inside Гидро, lowercase throughout
   });
 

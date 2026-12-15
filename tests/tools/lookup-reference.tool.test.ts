@@ -7,6 +7,7 @@
 
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { REFERENCE_SNAPSHOT_DATE } from '@/data/ocm-reference-data.js';
 import { lookupReference } from '@/mcp-server/tools/definitions/lookup-reference.tool.js';
 import { initReferenceDataService } from '@/services/reference-data/reference-data-service.js';
 
@@ -23,6 +24,22 @@ beforeEach(async () => {
 const ctx = () => createMockContext({ tenantId: 'test', errors: lookupReference.errors });
 
 describe('openchargemap_lookup_reference', () => {
+  it.each([
+    ['Moeve', 3584, 'Moeve (ES)'],
+    ['AgeVolt (SK)', 4043, 'AgeVolt (SK)'],
+  ] as const)('resolves %s offline on both surfaces', async (query, id, title) => {
+    const result = await runToolContract(lookupReference, { category: 'operators', query });
+    expect(result.structuredContent).toMatchObject({
+      source: 'bundled',
+      snapshotDate: REFERENCE_SNAPSHOT_DATE,
+      filterParam: 'operatorid',
+      matches: [{ id, title }],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain(`Reference data: bundled (captured ${REFERENCE_SNAPSHOT_DATE})`);
+    expect(text).toContain(`- ${id} — ${title}`);
+  });
+
   it.each([
     ['missing category', {}],
     ['unknown category', { category: 'networks' }],

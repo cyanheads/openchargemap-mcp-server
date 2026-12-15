@@ -162,27 +162,31 @@ function checkCircle(g: GeneratedBox, interior: [number, number][]): void {
 
   const center = unitVector(circle.latitude, circle.longitude);
   const angleTo = ([lat, lng]: [number, number]) => angleBetween(center, unitVector(lat, lng));
-  const points = [
-    ...boundarySamples(g),
+  const boundary = boundarySamples(g);
+  const boundaryMax = Math.max(...boundary.map(angleTo));
+  const inside = [
     ...GRID.flatMap((u) => GRID.map((t) => pointAt(g, u, t))),
     ...interior.map(([u, t]) => pointAt(g, u, t)),
   ];
-  expect(points.filter(([lat, lng]) => !boxContains(g.box, lat, lng))).toEqual([]);
-  expect(Math.max(...points.map(angleTo))).toBeLessThanOrEqual(circle.farthestAngle + 1e-9);
+  const contained = ([lat, lng]: [number, number]) => boxContains(g.box, lat, lng);
+  expect(boundary.every(contained) && inside.every(contained)).toBe(true);
+  expect(Math.max(boundaryMax, ...inside.map(angleTo))).toBeLessThanOrEqual(
+    circle.farthestAngle + 1e-9,
+  );
 
   // Some point of the box sits at the circle's edge: the radius is no larger than it must be.
-  const attained = Math.max(
-    ...boundarySamples(g).map(angleTo),
-    edgeMaximum(g, 0, center),
-    edgeMaximum(g, 1, center),
-  );
+  const attained = Math.max(boundaryMax, edgeMaximum(g, 0, center), edgeMaximum(g, 1, center));
   expect(Math.abs(attained - circle.farthestAngle)).toBeLessThan(1e-9);
 }
 
 describe('boxCircle', () => {
-  it('draws a circle around the box center that holds every point of the box and reaches its farthest point', () => {
-    fc.assert(fc.property(boxes, interiorFractions, checkCircle), { numRuns: 2000 });
-  });
+  // Keep 2,000 generated boxes while bounding the synchronous work in each Vitest case.
+  it.each([1, 2, 3, 4])(
+    'draws a circle around the box center that holds every point of the box and reaches its farthest point (batch %i)',
+    () => {
+      fc.assert(fc.property(boxes, interiorFractions, checkCircle), { numRuns: 500 });
+    },
+  );
 
   it('centers the Kamchatka–Alaska box at 57, -176.25 and reads it as crossing ±180°', () => {
     const circle = boxCircle({ sw_lat: 52.5, sw_lng: 158, ne_lat: 61.5, ne_lng: -150.5 });
