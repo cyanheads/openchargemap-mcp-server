@@ -34,13 +34,29 @@ const bundledConfig = {
 };
 
 const liveReferenceData = {
-  ConnectionTypes: [{ ID: 9001, Title: 'Live Connector', FormalName: 'LC-1' }],
-  Operators: [{ ID: 9002, Title: 'Live Network' }],
-  UsageTypes: [{ ID: 9003, Title: 'Live Public' }],
+  ConnectionTypes: [
+    {
+      ID: 9001,
+      Title: 'Live Connector',
+      FormalName: 'LC-1',
+      IsDiscontinued: null,
+      IsObsolete: null,
+    },
+  ],
+  Operators: [{ ID: 9002, Title: 'Live Network', WebsiteURL: null }],
+  UsageTypes: [
+    {
+      ID: 9003,
+      Title: 'Live Public',
+      IsPayAtLocation: null,
+      IsMembershipRequired: null,
+      IsAccessKeyRequired: null,
+    },
+  ],
   StatusTypes: [{ ID: 9004, Title: 'Live Operational', IsOperational: true }],
-  CurrentTypes: [{ ID: 9005, Title: 'Live Current' }],
-  ChargerTypes: [{ ID: 9006, Title: 'Live Level' }],
-  Countries: [{ ID: 9007, Title: 'Live Country', ISOCode: 'LC' }],
+  CurrentTypes: [{ ID: 9005, Title: 'Live Current', Description: null }],
+  ChargerTypes: [{ ID: 9006, Title: 'Live Level', IsFastChargeCapable: null, Comments: null }],
+  Countries: [{ ID: 9007, Title: 'Live Country', ISOCode: 'LC', ContinentCode: null }],
 };
 
 beforeEach(() => {
@@ -54,6 +70,31 @@ afterEach(() => {
 });
 
 describe('ReferenceDataService', () => {
+  it.each([
+    ['empty list', { Countries: [] }],
+    ['null row', { Operators: [null] }],
+    ['missing ID', { Operators: [{ Title: 'Test', WebsiteURL: null }] }],
+    ['missing title', { Operators: [{ ID: 123, WebsiteURL: null }] }],
+    ['blank title', { Operators: [{ ID: 123, Title: '   ', WebsiteURL: null }] }],
+    ['missing nullable column', { Operators: [{ ID: 123, Title: 'Test' }] }],
+    [
+      'duplicate ID',
+      { Operators: [...liveReferenceData.Operators, ...liveReferenceData.Operators] },
+    ],
+    ['bad ISO code', { Countries: [{ ...liveReferenceData.Countries[0], ISOCode: '123' }] }],
+  ])('retains every bundled category on %s', async (_, partial) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-04-01T12:00:00Z'));
+    fetchWithTimeout.mockResolvedValue(jsonResponse({ ...liveReferenceData, ...partial }));
+    const service = new ReferenceDataService({ ...bundledConfig, referenceRefresh: true });
+    await service.setup();
+    expect(service.source).toBe('bundled');
+    expect(service.snapshotDate).toBe(REFERENCE_SNAPSHOT_DATE);
+    expect(service.hasCountryCode('DE')).toBe(true);
+    expect(service.labelFor('connectiontypes', 9001)).toBeUndefined();
+    expect(service.labelFor('connectiontypes', 33)).toBe('CCS (Type 2)');
+  });
+
   it('reports the bundle on both surfaces after an incomplete refresh', async () => {
     fetchWithTimeout.mockResolvedValue(jsonResponse({ Operators: liveReferenceData.Operators }));
     await initReferenceDataService({ ...bundledConfig, referenceRefresh: true });
@@ -270,6 +311,25 @@ describe('ReferenceDataService word-start matching', () => {
     service.resolve(category, query, 10_000).matches.map((match) => match.id);
 
   it.each([
+    ['Type 2', [25, 1036, 26, 33]],
+    ['the Type 2', [25, 1036, 26, 33]],
+    ['Type 1', [1, 32, 1043]],
+    ['BS 136', []],
+    ['J 17 72', []],
+    ['IEC 6 2196', []],
+    ['177', [1, 7]],
+    ['1772', [1, 7]],
+    ['J-1772', [1, 7]],
+    ['SAE 1772', [1, 7]],
+    ['BS 1363', [3]],
+    ['IEC 62196', [2, 25, 26, 32, 33, 1036]],
+    ['IEC62196', [2, 25, 26, 32, 33, 1036]],
+    ['CHAdeMO 3', [2, 1044]],
+  ] as const)('respects numeric boundaries in %j', (query, expected) => {
+    expect(ids('connectiontypes', query)).toEqual(expected);
+  });
+
+  it.each([
     ['connectiontypes', 'J-1772', [1]],
     ['connectiontypes', 'SAE 1772', [1]],
     ['connectiontypes', '1772', [1]],
@@ -463,7 +523,7 @@ describe('ReferenceDataService non-Latin titles', () => {
     fetchWithTimeout.mockResolvedValue(
       jsonResponse({
         ...liveReferenceData,
-        Operators: [{ ID: 9101, Title: 'ΟΔΟΣΤΡΩΤΗΡΑΣ Φόρτιση' }],
+        Operators: [{ ID: 9101, Title: 'ΟΔΟΣΤΡΩΤΗΡΑΣ Φόρτιση', WebsiteURL: null }],
       }),
     );
     const live = new ReferenceDataService({ ...bundledConfig, referenceRefresh: true });
@@ -519,6 +579,7 @@ describe('ReferenceDataService query cost (linear time)', () => {
     ['leading "the" repeated', (size) => words(size, () => 'the')],
     ['one long word', (size) => 'a'.repeat(size)],
     ['digit run', (size) => '1'.repeat(size)],
+    ['multiword number', (size) => `type ${'1'.repeat(size)}`],
     ['one long line ending in a break', (size) => `${'§1 x'.repeat(size / 4)}\ny`],
     ['breaks throughout', (size) => `${'  \r\n'.repeat(size / 4)}x`],
     ['combining marks', (size) => 'e\u{301}'.repeat(size / 2)],

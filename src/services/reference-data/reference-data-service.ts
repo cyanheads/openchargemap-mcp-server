@@ -18,8 +18,10 @@ import {
   REFERENCE_SNAPSHOT,
   REFERENCE_SNAPSHOT_DATE,
   type ReferenceEntry,
+  type ReferenceSnapshot,
 } from '@/data/ocm-reference-data.js';
 import { statusAvailability } from '@/services/openchargemap/attribution.js';
+import { parseReferenceData } from './parse-reference-data.js';
 import type { ReferenceCategory, ReferenceMatch, ReferencePage, ReferenceSource } from './types.js';
 
 /** The `find_stations` input parameter each category's IDs feed (omitted where there's no direct filter). */
@@ -203,22 +205,13 @@ const RANK_EXACT = 1000;
 const RANK_WHOLE_WORDS = 2000;
 const RANK_WORD_START = 3000;
 
-/** OCM categories the live `/referencedata` response carries, mapped to this server's slugs. */
-export const LIVE_CATEGORY_KEYS: Record<ReferenceCategory, string> = {
-  connectiontypes: 'ConnectionTypes',
-  operators: 'Operators',
-  usagetypes: 'UsageTypes',
-  statustypes: 'StatusTypes',
-  currenttypes: 'CurrentTypes',
-  levels: 'ChargerTypes',
-  countries: 'Countries',
-};
-
 /** Word-start index for one entry's title and formal name. */
 interface EntryWords {
   /** Lowercase separator-free text from each word start to the end of its field. */
   compactStarts: string[];
   entry: ReferenceEntry;
+  /** Complete digit runs, including those next to letters in codes like J1772. */
+  numbers: Set<string>;
   /** Lowercase text from each word start (delimited or sub-word) to the end of its word. */
   starts: string[];
   /** Lowercase whitespace/punctuation-delimited words. */
@@ -227,6 +220,7 @@ interface EntryWords {
 
 function indexWords(entry: ReferenceEntry): EntryWords {
   const words = new Set<string>();
+  const numbers = new Set<string>();
   const starts: string[] = [];
   const compactStarts: string[] = [];
   for (const field of [entry.Title, entry.FormalName]) {
@@ -236,6 +230,7 @@ function indexWords(entry: ReferenceEntry): EntryWords {
     let fieldOffset = 0;
     for (const { word, lowerWord } of pairs) {
       words.add(lowerWord);
+      for (const digits of word.match(/\p{Nd}+/gu) ?? []) numbers.add(digits);
       for (const at of [0, ...subWordStarts(word)]) {
         starts.push(lowerWord.slice(at));
         compactStarts.push(compact.slice(fieldOffset + at));
@@ -243,7 +238,7 @@ function indexWords(entry: ReferenceEntry): EntryWords {
       fieldOffset += lowerWord.length;
     }
   }
-  return { entry, words, starts, compactStarts };
+  return { entry, words, numbers, starts, compactStarts };
 }
 
 /** Per-category index: ordered entries, ID lookup, word starts, exact keys, aliases. */
@@ -308,7 +303,13 @@ function rankMatches(index: CategoryIndex, words: string[]): Map<ReferenceEntry,
   // A repeated word adds no constraint. Checking each distinct word once keeps the per-entry
   // work bounded by the entry's own words rather than by the length of the query.
   const distinct = [...new Set(words)];
-  for (const { entry, words: entryWords, starts, compactStarts } of index.words) {
+  const numbers = words.length > 1 ? distinct.filter((word) => !/[^\p{Nd}]/u.test(word)) : [];
+  for (const { entry, words: entryWords, starts, compactStarts, numbers: runs } of index.words) {
+    // Require whole numbers even when removing separators would produce an alias or exact hit.
+    if (numbers.length && !numbers.every((number) => runs.has(number))) {
+      ranks.delete(entry);
+      continue;
+    }
     if (ranks.has(entry)) continue;
     if (distinct.every((word) => entryWords.has(word))) ranks.set(entry, RANK_WHOLE_WORDS);
     else if (
@@ -334,15 +335,7 @@ export class ReferenceDataService {
   async setup(): Promise<void> {
     this.activeDate = REFERENCE_SNAPSHOT_DATE;
     this.activeSource = 'bundled';
-    let data: Record<ReferenceCategory, ReferenceEntry[]> = {
-      connectiontypes: [...REFERENCE_SNAPSHOT.connectiontypes],
-      operators: [...REFERENCE_SNAPSHOT.operators],
-      usagetypes: [...REFERENCE_SNAPSHOT.usagetypes],
-      statustypes: [...REFERENCE_SNAPSHOT.statustypes],
-      currenttypes: [...REFERENCE_SNAPSHOT.currenttypes],
-      levels: [...REFERENCE_SNAPSHOT.levels],
-      countries: [...REFERENCE_SNAPSHOT.countries],
-    };
+    let data = REFERENCE_SNAPSHOT;
 
     if (this.serverConfig.referenceRefresh) {
       const refreshed = await this.tryRefresh();
@@ -389,7 +382,7 @@ export class ReferenceDataService {
   /**
    * Resolve a query to matching reference entries within a category, best first. Each query word
    * must start a word of the title or formal name — a delimited word or a CamelCase / letter–number
-   * sub-word — in any order, so "UK" never matches inside "Ukraine"; case, diacritics, and
+   * sub-word — in any order, so "US" never matches inside "Australia"; case, diacritics, and
    * separators are ignored, and a leading "the" is optional. Ranks every match (see
    * {@link rankMatches}), ties by ascending ID, then returns the `[offset, offset + limit)` window
    * alongside the full match count so the caller can disclose and page what the window left out.
@@ -408,11 +401,11 @@ export class ReferenceDataService {
       }
     }
 
-    const ordered = [...ranks]
-      .sort(([a, rankA], [b, rankB]) => rankA - rankB || a.ID - b.ID)
-      .map(([entry]) => entry);
+    const ordered = [...ranks].sort(([a, rankA], [b, rankB]) => rankA - rankB || a.ID - b.ID);
     return {
-      matches: ordered.slice(offset, offset + limit).map((e) => this.toMatch(category, e)),
+      matches: ordered
+        .slice(offset, offset + limit)
+        .map(([entry]) => this.toMatch(category, entry)),
       total: ordered.length,
     };
   }
@@ -447,10 +440,10 @@ export class ReferenceDataService {
     return index;
   }
 
-  private buildIndices(data: Record<ReferenceCategory, ReferenceEntry[]>): void {
+  private buildIndices(data: ReferenceSnapshot): void {
     this.indices.clear();
     for (const category of Object.keys(data) as ReferenceCategory[]) {
-      const entries = [...data[category]].sort((a, b) => a.ID - b.ID);
+      const entries = data[category].toSorted((a, b) => a.ID - b.ID);
       const byId = new Map(entries.map((e) => [e.ID, e]));
 
       const exact = new Map<string, ReferenceEntry[]>();
@@ -532,21 +525,7 @@ export class ReferenceDataService {
       const response = await fetchWithTimeout(url, 15_000, reqCtx, {
         headers: { 'X-API-Key': this.serverConfig.apiKey },
       });
-      const raw = (await response.json()) as Record<string, unknown>;
-
-      const result = {} as Record<ReferenceCategory, ReferenceEntry[]>;
-      for (const category of Object.keys(LIVE_CATEGORY_KEYS) as ReferenceCategory[]) {
-        const liveKey = LIVE_CATEGORY_KEYS[category];
-        const list = raw[liveKey];
-        if (!Array.isArray(list)) {
-          logger.warning(
-            'Reference refresh missing category; keeping bundled snapshot',
-            withExtra(reqCtx, { category: liveKey }),
-          );
-          return;
-        }
-        result[category] = (list as ReferenceEntry[]).map((e) => ({ ...e }));
-      }
+      const result = parseReferenceData(await response.json());
       logger.info('Reference data refreshed from live endpoint', reqCtx);
       return result;
     } catch (error) {
