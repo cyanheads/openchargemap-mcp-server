@@ -6,9 +6,9 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `openchargemap_find_stations` | The workhorse. Find EV charging stations near a point (lat/long + distance), within a bounding box, or along a route, optionally scoped to a country. Filter by connector type, minimum power, operator/network, data provider, usage type (public, membership required, pay at location, private), operational status, and minimum charge points. Coordinate-native — geocode a place name with `openstreetmap_search_places` first. Returns each station's title, address, distance (along a route: `routeDistance` and `offRouteDistance`), connections (type/power/count), operator, access, usage type ID, usage cost when on record, operational status, last-verified date, and data provider with its ID; provider license terms are listed once per page in the text output. Set `includeCommentSummary` for the comment count and latest dated check-in on each result. | `latitude`+`longitude`+`distance` OR `boundingbox` OR `route`; `distanceUnit?`, `countrycode?`, `connectiontypeid?`, `minpowerkw?`, `operatorid?`, `dataproviderid?`, `includeCommentSummary?`, `usagetypeid?`, `levelid?`, `statustypeid?`, `minchargepoints?`, `maxresults?`, `offset?` | `readOnlyHint: true`, `openWorldHint: true` |
+| `openchargemap_find_stations` | Find stations by radius, box, route or country. Filter by connector, power, network, provider, access, level, status and charge points. Optionally require one matching connection and fetch a comment summary per station. | `latitude` + `longitude`, `boundingbox`, `route` or `countrycode` alone. Optional `countrycode` on spatial searches, `distance`, `distanceUnit`, `connectiontypeid`, `minpowerkw`, `sameConnection`, `operatorid`, `dataproviderid`, `includeCommentSummary`, `usagetypeid`, `levelid`, `statustypeid`, `minchargepoints`, `maxresults`, `offset` (spatial) or `afterId` (country). | `readOnlyHint: true`, `openWorldHint: true` |
 | `openchargemap_get_station` | Full detail for one station by OCM numeric ID: every connection (type, level, power, current, quantity, status), operator + network, usage restrictions (pay/membership/access key), number of points, general comments, usage cost, site and operator contact details (withheld for a private residence), data provider with its license terms, media, the date the listing was created, and verification recency. Includes community check-ins inline when requested. | `id` (numeric OCM ID); `includeComments?` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
-| `openchargemap_lookup_reference` | Resolve Open Charge Map reference data → the integer IDs `find_stations` filters require. Turns "CCS", "CHAdeMO", "Tesla Supercharger", "Type 2", an operator name ("ChargePoint", "Tesla"), a usage type, a status, a current type, or a country name/code into its `connectiontypeid` / `operatorid` / `usagetypeid` / etc. Bundled and cached — offline, no network round trip. Browse a full category with no query. | `category` (enum), `query?` (name/code to resolve), `limit?`, `offset?` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
+| `openchargemap_lookup_reference` | Resolve connector, operator, usage, status and level names to filter IDs. Look up country codes or browse current types. Each call uses the in-memory snapshot. | `category`, `query?`, `limit?`, `offset?` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` |
 | `openchargemap_get_station_comments` | Community check-ins and comments for one station — the honest reliability signal. Returns user-reported comments and fault reports with ratings and dates, plus the station's registry operational status and last-verified date so an agent can flag "listed operational, but recent check-ins report a fault." | `id` (numeric OCM ID); `maxresults?`, `offset?` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 
 ### Resources
@@ -34,15 +34,16 @@ A companion `openstreetmap` MCP server already covers geocoding and places, but 
 
 **Audience:** EV drivers and trip-planning assistants, mobility and fleet-management tooling, mapping and travel agents — anyone resolving "nearest working charger for this car" anywhere in the world.
 
-**Scope:** Read-only v1. Global by default — country is an optional filter, never a hardcoded default. No DataCanvas (find/detail/resolve surface, not analytical rows). Preserve contributor and provider attribution and expose per-provider license terms.
+**Scope.** Read-only. Spatial searches have no implicit country filter. A country code can also define the whole search. Preserve contributor and provider attribution and expose per-provider license terms.
 
 ---
 
 ## Requirements
 
-- **POI geo-search** via OCM `/v3/poi` by radius (`latitude` + `longitude` + `distance`), bounding box (`boundingbox`, searched as a radius from its center and narrowed to the box), or route (`route`, sent as a `polyline`), optionally scoped by `countrycode`, with filters: `connectiontypeid`, `minpowerkw`, `operatorid`, `dataproviderid`, `usagetypeid`, `levelid`, `statustypeid`, `minchargepoints`.
+- **POI geo-search** via OCM `/v3/poi` by radius (`latitude` + `longitude` + `distance`), bounding box (`boundingbox`, searched as a radius from its center and narrowed to the box), or route (`route`, sent as a `polyline`), optionally scoped by `countrycode`, with filters: `connectiontypeid`, `minpowerkw`, `operatorid`, `dataproviderid`, `usagetypeid`, `levelid`, `statustypeid`, `minchargepoints`, `sameConnection`.
+- **Country listing** via `/v3/poi` with a recognized `countrycode`, `sortby=id_asc` and a `greaterthanid` cursor. Apply the same filters as spatial searches.
 - **Single-station detail** via OCM `/v3/poi?chargepointid=<id>` (numeric only; UUID lookup is not supported by the API — passing a UUID as `chargepointid` returns 100 random stations) — full connection/operator/usage breakdown, comments inline when requested.
-- **Reference-data resolution** — resolve a name to its integer ID from the bundled snapshot. An optional startup refresh replaces the in-memory copy only if the request succeeds.
+- **Reference-data resolution** from a bundled snapshot. Replace the in-memory copy only when all seven categories pass validation.
 - **Community reliability** — user comments/check-ins (embedded in the POI via `includecomments=true`) plus `DateLastVerified` and registry `StatusType`, surfaced together so registry-vs-reality mismatch is visible.
 - **Coordinate-native** — the server does not geocode place names; document the `openstreetmap_search_places` two-step in `find_stations`' description.
 - **Auth:** OCM requires an `X-API-Key` request header on every endpoint (`/poi`, `/referencedata`). Key is free (instant signup). A missing or invalid key returns **HTTP 403**.
@@ -61,9 +62,11 @@ A companion `openstreetmap` MCP server already covers geocoding and places, but 
 
 **`OpenChargeMapService`** — stateless HTTP client. Sets `X-API-Key` from config on every request, always `output=json&compact=false`. The candidate search uses `verbose=false`. Station detail and opt-in comment summaries use `verbose=true` so OCM includes explicit nulls. `withRetry` wraps the full fetch+parse pipeline under one 50 s deadline (inside the 60 s client timeout) with backoff calibrated for a rate-limited upstream (base ~1.5s); each attempt's fetch carries the ladder's signal, so the deadline also ends an attempt in flight. Each attempt has a 15 s request timeout; a route search that runs it out fails once, not retried, with a recovery asking for fewer points. A `Retry-After` from upstream paces the retry (waited out when the ladder allows, otherwise the call fails at once) and reaches the caller as `data.retryAfter` on `upstream_unavailable`; a permanent upstream rejection (a status the same request will get again, such as 400 or 414) is not retried and its recovery tells the caller to change the request's inputs. Station detail and candidate pools use a ten-minute tenant cache in `ctx.state`. Provider filters distinguish pools. Paging and comment summaries leave the pool intact.
 
+Validate primary responses inside the retry boundary, before caching. POIs and members of `Connections`, `MediaItems` and `UserComments` must be objects. The lists may be missing or null. A malformed primary response fails as `upstream_unavailable`. The optional page summary handles unreadable comment lists per station, preserving summaries for other stations.
+
 **`ReferenceDataService`** — init/accessor. At `setup()`:
 1. Load the bundled snapshot (a TS const committed to the repo, captured from `/v3/referencedata`) — this is the source of truth and the offline fallback.
-2. **Optionally** refresh from the live `/v3/referencedata` endpoint (gated by `OPENCHARGEMAP_REFERENCE_REFRESH`, default off): on success, replace the in-memory set; on any failure, log a warning and keep the bundled snapshot. Never let a refresh failure block startup.
+2. With `OPENCHARGEMAP_REFERENCE_REFRESH` enabled, parse all seven categories of `/v3/referencedata` with the same checks as the bundle generator. Require nonempty categories, valid rows and unique IDs within each category. Required nullable columns must be present. Replace the snapshot and UTC date together. On failure, warn and keep the bundle and its date. Only the generator reviews lost IDs and populated fields, so legitimate removals can go live at startup.
 3. Build per-category lookup indices: exact-ID map, word-start index over titles and formal names, separator-free exact-key map, and alias maps per category (connection types, charge levels, countries) so "J1772" → Type 1, "Supercharger" → NACS, "UK" → United Kingdom, "DC fast" → level 3, etc.
 
 The bundle contains 43 connection types, 1,034 operators, 250 countries, 3 current types, 3 charging levels, 10 status types and 8 usage types. `bun run reference:refresh` validates the seven projections, checks for duplicate or missing IDs and lost field values, then sorts each category by ID. It replaces the file atomically and records the UTC capture date.
@@ -77,7 +80,7 @@ The bundle contains 43 connection types, 1,034 operators, 250 countries, 3 curre
 | `OPENCHARGEMAP_API_KEY` | **Yes** | OCM API key, sent as the `X-API-Key` header on every request. Free instant signup at openchargemap.org. Startup fails fast with a `ConfigurationError` banner if unset. |
 | `OPENCHARGEMAP_BASE_URL` | No | Override the OCM API base (default `https://api.openchargemap.io/v3`). For a private mirror or testing. |
 | `OPENCHARGEMAP_REFERENCE_REFRESH` | No | `z.stringbool()`, default `false`. When `true`, refresh reference data from `/v3/referencedata` at startup, falling back to the bundled snapshot on failure. When `false`, use the bundled snapshot only (fully offline). |
-| `OPENCHARGEMAP_CLAMP_LIMITS` | No | `z.stringbool()`, default `true`. Clamp oversized positive integer page sizes to 200 stations or 100 comments/reference entries. `false` restores rejection. Each clamp emits one notice, log and `openchargemap.pagination.clamps` increment with bounded tool/parameter labels. |
+| `OPENCHARGEMAP_CLAMP_LIMITS` | No | `z.stringbool()`, default `true`. Clamp oversized positive integer page sizes to 800 stations, 1,000 comments or 2,000 reference entries. `false` restores rejection. Each clamp emits one notice, log and `openchargemap.pagination.clamps` increment with bounded tool/parameter labels. |
 
 `server-config.ts` is a lazy-parsed Zod schema separate from framework config; `parseEnvConfig` maps schema paths → env var names so errors name `OPENCHARGEMAP_API_KEY`, not `apiKey`. Use `z.stringbool()` for the boolean (never `z.coerce.boolean()`).
 
@@ -105,22 +108,21 @@ Each step is independently testable. Tests must include at least one sparse-payl
 
 ### `openchargemap_find_stations`
 
-The workhorse. Wraps `GET /v3/poi`. Coordinate-native; place names geocode through `openstreetmap_search_places` first (documented in the description, not implemented here).
+Wraps `GET /v3/poi`. Use `openstreetmap_search_places` to geocode place names. A recognized country code alone requests a country listing in ascending station ID order. For a radius, box or route, the code narrows the area. An unknown code on a spatial search is ignored with a notice.
 
-**Description (final):**
-> Find EV charging stations from the global Open Charge Map registry near a point, within a bounding box, or along a route. Provide one location: a center (`latitude` + `longitude` + `distance`), a `boundingbox`, or a `route` (its points in travel order, with `distance` as the corridor half-width); optionally scope to a country with `countrycode`. This tool is coordinate-native and does not geocode place names — resolve a place like "Ballard, Seattle" to coordinates with `openstreetmap_search_places` first, then pass them here. Filter by connector type, minimum power (kW), operator/network, data provider (`dataproviderid`), usage type (public, membership required, pay at location, private; price is not a usage type), charge level, operational status, and minimum charge points. Filter IDs are integers — resolve a connector or network name to its IDs with `openchargemap_lookup_reference` and pass every returned ID (e.g. "CCS" -> [32, 33]; Open Charge Map distinguishes CCS Type 1 (32, common in North America) and Type 2 (33, common in Europe); 33 alone can miss Type 1 stations). Each result includes title, address, distance from the search point (along a route: `routeDistance` along it and `offRouteDistance` off it), connections (type, power, count), operator, access rules, usage type ID, usage cost when on record, registry operational status, the last-verified date, and the data provider with its ID; the text output lists the license terms of each provider once per page, after the stations. Set `includeCommentSummary` to see comment counts and the latest dated comment’s check-in status. Results come back one page at a time: when a page reports truncated, repeat the same search with the reported `nextOffset` to read the next one.
+Select only the reference IDs that meet the caller’s requirements. Use `[32, 33]` for CCS only when either Type 1 or Type 2 works. OCM matches alternatives within an ID list. Each member must fit in a signed 32-bit integer. One out-of-range value rejects the call before OCM can silently drop a filter.
 
 **Input:**
 
 ```ts
 z.object({
-  // --- Location: radius OR bbox OR route (validated in handler: exactly one mode) ---
+  // A country can also restrict a spatial search.
   latitude: z.number().min(-90).max(90).optional()
     .describe('Center latitude (WGS84 decimal degrees). Use with longitude + distance for a radius search. Resolve place names via openstreetmap_search_places first.'),
   longitude: z.number().min(-180).max(180).optional()
     .describe('Center longitude (WGS84 decimal degrees). Use with latitude + distance for a radius search.'),
-  distance: z.number().positive().max(500).default(25)
-    .describe('Search radius from the center point — or, along a route, the corridor half-width: how far from the route a station may sit — in the unit given by distanceUnit (default km). Max 500. For a radius, keep small (5-25) in dense urban areas and widen for rural coverage; for a driving corridor, 2-10 km is typical.'),
+  distance: z.number().positive().max(500).optional()
+    .describe('Radius or route corridor half-width in distanceUnit. Defaults to 25 in the handler. Ignored with a notice for a box or country listing.'),
   distanceUnit: z.enum(['KM', 'Miles']).default('KM')
     .describe('Unit for the distance parameter and the returned distance values.'),
   boundingbox: z.object({
@@ -129,7 +131,7 @@ z.object({
     ne_lat: z.number().min(-90).max(90).describe('North-east corner latitude.'),
     ne_lng: z.number().min(-180).max(180).describe('North-east corner longitude.'),
   }).optional()
-    .describe('Bounding-box search as an alternative to a center+radius. The box is searched outward from its center, so its stations come back nearest the center first, each with its distance from the center in distanceUnit. The latitude corners may come in either order; a sw_lng greater than ne_lng spans the ±180° meridian (e.g. sw_lng 170, ne_lng -170 is the 20° around it, not the 340° between). Mutually exclusive with latitude/longitude/distance and route — sending a boundingbox alongside a latitude or a longitude is rejected, not resolved in favour of one of them.'),
+    .describe('Bounding-box search as an alternative to a center+radius. The box is searched outward from its center, so its stations come back nearest the center first, each with its distance from the center in distanceUnit. The latitude corners may come in either order; a sw_lng greater than ne_lng spans the ±180° meridian (e.g. sw_lng 170, ne_lng -170 is the 20° around it, not the 340° between). Mutually exclusive with latitude/longitude and route. An explicit distance is ignored with a notice.'),
   route: z.array(z.object({
     latitude: z.number().min(-90).max(90).describe('Point latitude (WGS84 decimal degrees).'),
     longitude: z.number().min(-180).max(180).describe('Point longitude (WGS84 decimal degrees).'),
@@ -138,30 +140,34 @@ z.object({
 
   // --- Scope + filters (all optional; integer IDs resolve via openchargemap_lookup_reference) ---
   countrycode: z.string().length(2).regex(/^[A-Za-z]{2}$/).optional()
-    .describe('Restrict to one country by ISO 3166-1 alpha-2 code (e.g. "US", "FR", "GB"). Omit for a global search. An unrecognized code is not applied; the summary and notice disclose the unrestricted search. Resolve valid codes with openchargemap_lookup_reference (countries).'),
-  connectiontypeid: z.union([z.number().int().min(0), z.array(z.number().int().min(0)).min(1).max(10)]).optional()
-    .describe('Connector type ID, or an array of IDs (OR-matched). Resolve names with openchargemap_lookup_reference — e.g. CCS is two IDs, 32 (Type 1, North America) and 33 (Type 2, Europe and most other regions), so pass [32, 33] when the region is unknown; CHAdeMO=2, NACS/Tesla Supercharger=27, Type 2 socket=25, Type 1/J1772=1.'),
+    .describe('ISO 3166-1 alpha-2 code. Use alone for a country listing or with a spatial search to restrict it. An unknown code alone fails. Resolve codes with openchargemap_lookup_reference (countries).'),
+  afterId: z.int32().nonnegative().optional()
+    .describe('For country-only searches, pass the previous nextAfterId to advance past the last ID examined.'),
+  connectiontypeid: z.union([z.int32().min(0), z.array(z.int32().min(0)).min(1).max(10)]).optional()
+    .describe('Connector type ID, or an array of IDs (OR-matched). Resolve names with openchargemap_lookup_reference — e.g. CCS is two IDs, 32 (Type 1, North America) and 33 (Type 2, Europe and most other regions), so pass [32, 33] only if either works; CHAdeMO=2, NACS/Tesla Supercharger=27, Type 2 socket=25, Type 1/J1772=1.'),
   minpowerkw: z.number().positive().max(1000).optional()
-    .describe('Minimum charging power in kW across any connection at the station. Use ~50 for DC fast charging, ~150 for high-power DC. Stations whose fastest connection is below this are excluded.'),
-  operatorid: z.union([z.number().int().positive(), z.array(z.number().int().positive()).min(1).max(10)]).optional()
+    .describe('Minimum power in kW. By default any connection can meet the minimum.'),
+  sameConnection: z.boolean().default(false)
+    .describe('Require one connection to satisfy the supplied connector, minimum power and level together. Missing evidence cannot satisfy a supplied criterion.'),
+  operatorid: z.union([z.int32().positive(), z.array(z.int32().positive()).min(1).max(10)]).optional()
     .describe('Operator/network ID, or array of IDs (OR-matched). Resolve a network name with openchargemap_lookup_reference (category "operators") — e.g. "Tesla", "ChargePoint".'),
-  dataproviderid: z.union([z.number().int().positive(), z.array(z.number().int().positive()).min(1).max(10)]).optional()
+  dataproviderid: z.union([z.int32().positive(), z.array(z.int32().positive()).min(1).max(10)]).optional()
     .describe('Data provider ID or up to ten alternatives. Use dataProviderId from a station record.'),
   includeCommentSummary: z.boolean().default(false)
     .describe('Fetch a summary of community check-ins for the current page.'),
-  usagetypeid: z.union([z.number().int().min(0), z.array(z.number().int().min(0)).min(1).max(10)]).optional()
+  usagetypeid: z.union([z.int32().min(0), z.array(z.int32().min(0)).min(1).max(10)]).optional()
     .describe('Usage/access type ID, or array (OR-matched). Resolve via openchargemap_lookup_reference (category "usagetypes") — e.g. Public=1, Public-Pay At Location=5, Public-Membership Required=4.'),
-  levelid: z.union([z.number().int().positive(), z.array(z.number().int().positive()).min(1).max(3)]).optional()
+  levelid: z.union([z.int32().positive(), z.array(z.int32().positive()).min(1).max(3)]).optional()
     .describe('Charge level ID (1=Low <2kW, 2=Medium >2kW, 3=High >40kW/fast). Array OR-matched. Use 3 as a coarse "fast charging only" filter when a specific connector is not required.'),
-  statustypeid: z.union([z.number().int().min(0), z.array(z.number().int().min(0)).min(1).max(10)]).optional()
+  statustypeid: z.union([z.int32().min(0), z.array(z.int32().min(0)).min(1).max(10)]).optional()
     .describe('Registry operational-status ID, or array (OR-matched). Resolve via openchargemap_lookup_reference (category "statustypes"). NOTE: registry status is operator-reported and can be stale — combine with dateLastVerified and openchargemap_get_station_comments to judge real-world reliability, do not treat it as ground truth.'),
   minchargepoints: z.number().int().positive().optional()
-    .describe('Minimum number of charge points (stalls) at the station. Filters out single-point locations when you need a station likely to have an open stall.'),
+    .describe('Minimum charge points. Use the reported count or estimate from known connector quantities. Keep stations with unknown capacity and flag them.'),
 
-  maxresults: pageLimitSchema(200).default(25)
-    .describe('Maximum stations to return, nearest the search point first — the center of a radius search or of a bounding box — or in route order along a route. Max 200; larger values are clamped to 200.'),
-  offset: z.number().int().min(0).max(499).default(0)
-    .describe('Matching stations to skip before the returned page, for reading past a truncated result. Repeat the same search with the nextOffset value the previous call reported. One search reaches at most 500 stations, so 499 is the deepest offset that can return one — narrow the area or add filters to reach stations beyond that. Ordering is by distance from the search point (a bounding box\'s center), or along a route by routeDistance then offRouteDistance, with station ID breaking ties, and stable, but Open Charge Map is edited continuously, so a station added or removed between pages can shift what a later offset lands on.'),
+  maxresults: pageLimitSchema(800).default(25)
+    .describe('Maximum stations per page. Values above 800 clamp by default.'),
+  offset: z.number().int().min(0).max(4999).default(0)
+    .describe('For spatial pages, skip this many matches. Follow nextOffset when present. Must be zero for a country listing.'),
 })
 ```
 
@@ -183,24 +189,27 @@ z.object({
       countryCode: z.string().optional().describe('ISO 3166-1 alpha-2 country code.'),
       latitude: z.number().describe('Station latitude (WGS84).'),
       longitude: z.number().describe('Station longitude (WGS84).'),
-      accessComments: z.string().optional().describe('Free-text access notes. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.'),
+      accessComments: z.string().optional().describe('Free-text access notes. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.'),
     }).describe('Structured station address and coordinates.'),
-    distance: z.number().optional().describe('Distance from the search point: the center of a radius search or of a bounding box. Absent along a route, which reports routeDistance and offRouteDistance instead.'),
+    distance: z.number().optional().describe('Distance from the center of a radius or box search when reported. Absent for routes and country listings.'),
     routeDistance: z.number().optional().describe("Route searches only: distance along the route from its first point to the station's nearest point on the route — the order a driver meets stations."),
     offRouteDistance: z.number().optional().describe('Route searches only: distance from the station to its nearest point on the route — the detour off it. At most the requested distance.'),
     distanceUnit: z.enum(['KM', 'Miles']).optional().describe('Unit of distance, routeDistance, and offRouteDistance.'),
     operator: z.string().optional().describe('Operating network name (e.g. "ChargePoint", "Tesla"). Absent when OCM has no operator on record.'),
     operatorId: z.number().optional().describe('OCM operator ID — resolve names via openchargemap_lookup_reference.'),
+    operatorReference: z.string().optional().describe('Operator reference for the site or its equipment.'),
     usageType: z.string().optional().describe('Access/usage type title (e.g. "Public", "Public - Pay At Location"). Absent when OCM has no usage type.'),
     usageTypeId: z.number().optional().describe('Usage type ID — the value the openchargemap_find_stations usagetypeid filter takes. 0 is OCM\'s "(Unknown)" type. Absent when OCM has no usage type on record.'),
-    usageCost: z.string().optional().describe('Free-text cost (e.g. "£0.30/kWh"). Absence means unknown, not free. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.'),
+    usageCost: z.string().optional().describe('Free-text cost (e.g. "£0.30/kWh"). Absence means unknown, not free. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.'),
     isPayAtLocation: z.boolean().optional().describe('Whether payment is required at the location. Absent when usage type is unknown.'),
     isMembershipRequired: z.boolean().optional().describe('Whether a membership or RFID card is required. Absent when usage type is unknown.'),
     isAccessKeyRequired: z.boolean().optional().describe('Whether a physical access key is required. Absent when usage type is unknown.'),
     numberOfPoints: z.number().optional().describe('Reported number of charge points (stalls). Often absent — absence means unknown, not zero.'),
+    chargePointBasis: z.enum(['reported', 'estimated', 'unknown']).optional().describe('Evidence for minchargepoints. Omitted without that filter.'),
     status: z.string().optional().describe('Registry operational status (e.g. "Operational", "Temporarily Unavailable"). Operator-reported; may be stale.'),
     statusTypeId: z.number().optional().describe('Registry status ID — the value the openchargemap_find_stations statustypeid filter takes. Absent when OCM has no status on record.'),
     isOperational: z.boolean().optional().describe('Whether the registry marks the status operational. Absent when the operational state is unknown. A true value can still mask a broken charger — corroborate with comments and dateLastVerified.'),
+    datePlanned: z.string().optional().describe('Planned commissioning timestamp. A passed date does not establish that the station opened.'),
     dateLastVerified: z.string().nullable().optional().describe('ISO 8601 date the listing was last verified. Stale (>12 months) is a reliability caveat. null when never verified.'),
     isRecentlyVerified: z.boolean().optional().describe('Whether the listing was verified recently.'),
     connections: z.array(z.object({
@@ -220,32 +229,35 @@ z.object({
     })).describe('Connectors at the station. Empty when OCM has no connection data on record.'),
     dataProvider: z.string().optional().describe('Source that provided the listing (e.g. "afdc.energy.gov").'),
     dataProviderId: z.number().optional().describe('OCM data provider ID for the dataproviderid filter. Provider titles are not unique — two providers can share one with different license terms — so the ID is what identifies the provider.'),
+    dataProviderReference: z.string().optional().describe('Opaque reference for this station in the provider’s records.'),
     dataProviderLicense: z.string().optional().describe('License terms supplied by the station data provider. Absent when unspecified.'),
     isOpenDataLicensed: z.boolean().optional().describe('Whether the provider marks its data as openly licensed. Absent when unknown.'),
     commentCount: z.number().int().nonnegative().nullable().optional().describe('All comments including metadata-only check-ins. Null when unavailable.'),
     latestCommentDate: z.string().nullable().optional().describe('Newest valid comment timestamp, or null.'),
     latestCheckinStatus: z.string().nullable().optional().describe('Outcome of that same comment, or null.'),
-  })).describe('Matching stations, nearest the search point first — the center of a radius search or of a bounding box — or in route order along a route.'),
+  })).describe('Matches in distance order for a radius or box, travel order for a route, or ascending station ID order for a country listing.'),
   searchSummary: z.string().describe('Human-readable echo of the resolved search: location mode, scope, and active filters as the server applied them.'),
   attribution: z.string().describe('Attribution to Open Charge Map contributors and station data providers; license terms vary by provider.'),
 })
 ```
 
-`totalCount` via `ctx.enrich.total(n)`, declared on the enrichment block: the matching stations in the retrieved pool of up to 500 candidates, before `offset`/`maxresults` selects the page — exact when no additional upstream stations remain, otherwise a floor. Truncation via `ctx.enrich.truncated({ shown, cap })` — the standard `truncated` / `shown` / `cap` fields (with `nextOffset` and `notice`) are populated by the framework **only when a page leaves stations out**, so they are declared on the enrichment block, never as required `output` fields (declaring them required throws `-32007` on every non-truncated result). `searchSummary` and `attribution` carry agent-facing context that must reach both client surfaces — put them in `output` (so `format-parity` drags them into `format()`); the truncation block rides `enrichment`.
+**Page metadata.** `totalCount` counts matching stations in the retrieved spatial pool before paging, or returned rows on the current country page. With `minchargepoints`, `unknownCapacityCount` counts stations in that same set with no evidence of capacity. A reported count, including zero, wins over a sum of known connector quantities. Connector quantities can overstate simultaneous capacity. Omit both capacity evidence fields without the filter.
 
-With `includeCommentSummary`, fetch the page's distinct valid IDs in one verbose `/v3/poi` request with `includecomments=true`, comma-separated `chargepointid` and `maxresults` equal to the ID count. OCM otherwise returns at most 100 of the 200 stations a page may contain. Join by ID in page order. Each request reads fresh summaries independently of the ten-minute detail cache, so a new comment can appear in search before it appears on the station. An explicit null or empty `UserComments` on a matched row means zero. An absent row or key, unreadable list or failed secondary request leaves all three fields null and adds a notice. Compare valid dates by instant. Never borrow an older outcome when the latest comment lacks one. Cancellation and the shared deadline still end the call.
+Declare `truncated`, `shown`, `cap`, `nextOffset`, `nextAfterId` and `notice` on enrichment. Truncation fields are conditional. Requiring them on every output breaks complete responses. Keep `searchSummary` and `attribution` in the output so the formatter includes both. Empty-page guidance names only applied filters. An empty country page can still have a cursor.
 
-**`format()`** renders: a header line with `searchSummary`, then per station a block — `**{title}** — {distance} {unit}` / a `Route: {routeDistance} {unit} along, {offRouteDistance} {unit} off it` line in route mode / address / operator + usageType (each followed by its ID, `Operator: id N` when only the ID is known) / `Usage cost` / `Data provider: {name} (id N)` / each connection as `{connectionType} · {powerKW} kW · {currentType} ×{quantity}` / a status line `Status: {status} · last verified {dateLastVerified}` with an explicit caveat when `dateLastVerified` is stale or `isOperational` is false/null. After the last station, a closing `Data providers:` block lists one entry per provider ID — `  - {name} (id N) · open data licensed: yes|no · Provider license: {text|unspecified}` — so terms every row shares appear once per page; a station with no provider ID, or terms that differ from the entry listed under its ID, keeps its terms inline. The attribution closes the text. Every `output` field appears in the rendered text (lint-enforced).
+With `includeCommentSummary`, fetch the page's distinct valid IDs in one verbose `/v3/poi` request with `includecomments=true`, comma-separated `chargepointid` and `maxresults` equal to the ID count. OCM otherwise returns at most 100 of the 800 stations a page may contain. Join by ID in page order. Each request reads fresh summaries independently of the ten-minute detail cache, so a new comment can appear in search before it appears on the station. An explicit null or empty `UserComments` on a matched row means zero. An absent row or key, unreadable list, encoded target over 8,177 bytes or failed secondary request leaves all three fields null and adds a notice. Compare valid dates by instant. Never borrow an older outcome when the latest comment lacks one. Cancellation and the shared deadline still end the call.
+
+**`format()`** renders: a header line with `searchSummary`, then per station a block — `**{title}** — {distance} {unit}` / a `Route: {routeDistance} {unit} along, {offRouteDistance} {unit} off it` line in route mode / address / operator + usageType (each followed by its ID, `Operator: id N` when only the ID is known) / `Usage cost` / `Data provider: {name} (id N)` / each connection as `{connectionType} · {powerKW} kW · {currentType} ×{quantity}` / a status line `Status: {status} · last verified {dateLastVerified}` with an explicit caveat when `dateLastVerified` is stale or `isOperational` is false/null. After the last station, a closing `Data providers:` block lists one entry per provider ID — `  - {name} (id N) · open data licensed: yes|no · Provider license: {text|unspecified}` — so terms every row shares appear once per page; a station with no provider ID, or terms that differ from the entry listed under its ID, keeps its terms inline. The attribution closes the text. Every `output` field appears in the rendered text (lint-enforced). Preserve `datePlanned` alongside status and verification, even without a status. Keep source references on their individual rows even when the provider or operator lacks a title or ID. Include the capacity basis when filtering by charge points.
 
 **Errors:**
 
 ```ts
 errors: [
   { reason: 'invalid_location', code: JsonRpcErrorCode.InvalidParams,
-    when: 'No search area was provided; or only one half of a center arrived; or a boundingbox or a route arrived alongside another location or a stray latitude or longitude; or Open Charge Map cannot search the route — a leg spans 180° of longitude or more, the corridor reaches past a pole or ±180° longitude, or the request runs past the 8,177 bytes Open Charge Map accepts.',
-    recovery: 'Provide exactly one location — latitude + longitude (+ optional distance), a boundingbox, or a route — with no leftover coordinate beside a box or a route. Geocode a place name with openstreetmap_search_places to obtain coordinates. A route the server cannot search names its own fix: add points to a long leg, narrow distance, or send fewer points.' },
+    when: 'Missing or conflicting location, unrecognized country as the only location, incompatible cursor or offset, unsupported route geometry or encoded search target over 8,177 bytes.',
+    recovery: 'Provide a center, box, route or recognized country. Use afterId only for a country listing and a positive offset only for spatial pages. Split a leg spanning at least 180° of longitude, narrow a corridor crossing a pole or ±180°, or simplify a long route.' },
   { reason: 'upstream_unavailable', code: JsonRpcErrorCode.ServiceUnavailable, retryable: true,
-    when: 'OCM returned a non-2xx response or timed out.',
+    when: 'OCM returned an error, timed out or supplied unusable data, including a non-advancing country page.',
     recovery: 'Retry after a short delay. If it persists, OCM may be rate-limiting or down — reduce call frequency.' },
   { reason: 'auth_failed', code: JsonRpcErrorCode.Unauthorized,
     when: 'OCM returned HTTP 401 or 403 — the API key is missing or invalid.',
@@ -268,8 +280,8 @@ Both station tools accept one numeric identifier under `id`, `stationid` or `ocm
 
 ```ts
 z.object({
-  id: z.number().int().positive()
-    .describe('Numeric OCM station ID (e.g. 145452).'),
+  id: z.int32().positive()
+    .describe('Numeric OCM station ID from openchargemap_find_stations stations[].id.'),
   includeComments: z.boolean().default(false)
     .describe('Include community check-ins and comments inline in the response. Adds payload but gives the real-world reliability signal alongside the registry status. Every comment on record comes back at once, unpaged — on a station with hundreds of check-ins that is a large response, so prefer openchargemap_get_station_comments, which returns them a page at a time.'),
 })
@@ -281,7 +293,7 @@ z.object({
 z.object({
   station: z.object({
     // ...shared station fields, plus:
-    generalComments: z.string().optional().describe('Free-text operator notes about the station. Absent when none on record. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.'),
+    generalComments: z.string().optional().describe('Free-text operator notes about the station. Absent when none on record. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.'),
     // Contact fields are withheld when OperatorInfo.IsPrivateIndividual is true (a private residence).
     contactPhone: z.string().optional().describe('Site contact phone, free text as recorded. Absent when none on record or when the station is a private residence.'),
     contactPhoneSecondary: z.string().optional().describe('Second site contact, free text as recorded (occasionally an email address). Absent when none on record or when the station is a private residence.'),
@@ -314,7 +326,7 @@ z.object({
 })
 ```
 
-> **`reliabilityNote` is honest signal, not a fabricated score.** It is plain prose derived from observable facts the server has — `dateLastVerified` age, `isOperational`, and the count of fault-type vs. positive comments when present. No synthetic confidence percentage or composite metric (per the no-fabricated-signal rule). Omitted entirely when there is nothing to caveat.
+> `reliabilityNote` reports concrete concerns about verification age, coordinates, registry status and recorded visits. Suppress an unknown operational state when it is the only caveat. A lone failed visit or unavailable or partly operational status (IDs 30 and 75) still warrants a warning even if `IsOperational` is absent. `datePlanned` never determines reliability.
 
 **Errors:**
 
@@ -341,7 +353,7 @@ errors: [
 The DX layer. Resolves friendly names to the integer filter IDs `find_stations` needs, served from the bundled/cached reference snapshot — **no network round trip** (`openWorldHint: false`). Also browses a full category when `query` is omitted. This is the bounded-set, name→opaque-ID resolver pattern (MCP-side list filtering): word-start token match over the full category, no fuzzy library for the default path.
 
 **Description (final):**
-> Resolve Open Charge Map reference data to the integer IDs that openchargemap_find_stations filters require. Pick a category and pass a name or code to resolve — "CCS" or "Tesla Supercharger" -> a connectiontypeid, "ChargePoint" -> an operatorid, "Public - Pay At Location" -> a usagetypeid, "France" or "FR" -> a country. A connector name can resolve to several regional variants ("CCS" matches CCS Type 2 = 33 and CCS Type 1 = 32, the North American form) — pass every returned ID to find_stations as an array, not just the first. Omit the query to browse the whole category. Large categories come back one page at a time: when a page reports truncated, repeat the call with the reported nextOffset to read the next one.
+> Resolve reference entries by name or code. Read the titles and select only the IDs that meet the caller’s requirements. Pick CCS Type 1 (32) or Type 2 (33), or use both if either works. Omit the query to browse the category. Follow `nextOffset` when present.
 
 **Input:**
 
@@ -357,9 +369,9 @@ z.object({
     'countries',
   ]).describe('Which reference set to query. connectiontypes -> connectiontypeid; operators -> operatorid; usagetypes -> usagetypeid; statustypes -> statustypeid; currenttypes -> current type; levels -> charge level (1/2/3); countries -> ISO country.'),
   query: z.string().regex(/\S/, 'query must contain at least one non-whitespace character').optional()
-    .describe('Name, title, code, or alias to resolve (e.g. "CCS", "CHAdeMO", "Tesla", "Public", "France", "FR", "UK", "DC fast"). Case-insensitive; accents, spacing, and punctuation are ignored ("J-1772", "Euro plug"). Each query word must start a word of the title or formal name, in any order — including a part of a joined word ("point" finds ChargePoint), never the middle of one ("US" does not match Australia). Known aliases cover connectors, countries, and charge levels ("UK" -> United Kingdom, "DC fast" -> level 3). Omit to browse the entire category.'),
-  limit: pageLimitSchema(100).default(25)
-    .describe('Maximum entries to return when browsing or when a query matches several. Max 100; larger values are clamped to 100.'),
+    .describe('Match word starts in titles and formal names or resolve a known alias. A standalone number in a multiword query must match a complete number. Omit to browse the category.'),
+  limit: pageLimitSchema(2000).default(25)
+    .describe('Maximum entries per page. Values above 2,000 clamp by default.'),
   offset: z.number().int().min(0).default(0)
     .describe('Entries to skip before the returned page, for reading past a truncated result. Repeat the same call with the nextOffset value the previous one reported. Applies to browsing and to a query with many matches alike; the order is stable, so every entry is reachable by paging.'),
 })
@@ -384,9 +396,9 @@ z.object({
 })
 ```
 
-`totalCount` via `ctx.enrich.total(n)`; truncation (browsing a category larger than `limit` — only `operators`/`countries` exceed it) via `ctx.enrich.truncated({ shown, cap })`, declared on the enrichment block. `format()` renders each match as `{id} — {title}{ formalName/isoCode/detail }`, then `filterParam` guidance, then `source` + `snapshotDate` + attribution.
+`totalCount` covers the full match set before pagination. The enrichment block carries truncation and `nextOffset`. Keep the `filterParam` label even on an empty page, but recommend selecting IDs only when the page contains matches. Countries use `isoCode` and current types have no direct filter. Show `source`, `snapshotDate` and attribution.
 
-**Matching:** fold the text (compatibility-decompose, drop the combining diacritics of Latin, Greek, and Cyrillic, map letters Unicode does not decompose — ø, ı, ð, æ, ß and the like — to their Latin base; other scripts' letters are kept, so Cyrillic, Greek, and Arabic titles resolve), then split on whitespace and punctuation. Each query word must start a word of the title or formal name, in any order; a word start includes CamelCase and letter–digit sub-words ("point" finds ChargePoint), never the middle of a word ("US" does not match Australia, "UK" does not match Ukraine). A separator-insensitive path ("J-1772", "U.K.") reaches exact and alias keys, and a leading "the" is optional. Matches rank in four tiers: curated alias (in its listed order), exact title / formal name / ISO code, every word a whole word of the entry, then word-start; ties break by ascending ID. This runs over the **complete** category set (not a page). Curated aliases are per category: connectors (`J1772`→Type 1 (1), `CCS`→both CCS (32, 33) with CCS Type 2 (33) ranked first, `CCS1`/`Combo 1`→32, `CCS2`/`Combo 2`→33, `Tesla`/`Supercharger`/`NACS`→27, `Type 2`→25/1036), charge levels (`fast`, `DC fast`, `DCFC`→3), and countries (`UK`, `Great Britain`, `Britain`, `England`, `Scotland`, `Wales`, `Northern Ireland`→GB; `USA`, `United States of America`→US; `Holland`→NL; `South Korea`→KR; `North Korea`→KP). No fuzzy fallback in v1 — on empty match, return zero matches with a recovery that says "browse the category with no query."
+**Matching:** fold the text (compatibility-decompose, drop the combining diacritics of Latin, Greek, and Cyrillic, map letters Unicode does not decompose — ø, ı, ð, æ, ß and the like — to their Latin base; other scripts' letters are kept, so Cyrillic, Greek, and Arabic titles resolve), then split on whitespace and punctuation. Each query word must start a word of the title or formal name, in any order; a word start includes CamelCase and letter–digit sub-words ("point" finds ChargePoint), never the middle of a word ("US" does not match Australia). "UK" ranks the United Kingdom alias first and also matches the start of Ukraine. In a multiword query a numeric token must span a full run of digits, including on the compact path. "BS 136" misses BS1363 while "BS 1363" matches. A single "177" can still find J1772. A separator-insensitive path ("J-1772", "U.K.") reaches exact and alias keys, and a leading "the" is optional. Matches rank in four tiers: curated alias (in its listed order), exact title / formal name / ISO code, every word a whole word of the entry, then word-start; ties break by ascending ID. This runs over the **complete** category set (not a page). Curated aliases are per category: connectors (`J1772`→Type 1 (1), `CCS`→both CCS (32, 33) with CCS Type 2 (33) ranked first, `CCS1`/`Combo 1`→32, `CCS2`/`Combo 2`→33, `Tesla`/`Supercharger`/`NACS`→27, `Type 2`→25/1036), charge levels (`fast`, `DC fast`, `DCFC`→3), and countries (`UK`, `Great Britain`, `Britain`, `England`, `Scotland`, `Wales`, `Northern Ireland`→GB; `USA`, `United States of America`→US; `Holland`→NL; `South Korea`→KR; `North Korea`→KP). No fuzzy fallback in v1 — on empty match, return zero matches with a recovery that says "browse the category with no query."
 
 **Empty results:** success with `matches: []`, `totalCount: 0` and a notice echoing the query and suggesting spelling checks or browsing the category.
 
@@ -407,10 +419,10 @@ Community check-ins for one station — the honest reliability signal beyond the
 
 ```ts
 z.object({
-  id: z.number().int().positive()
-    .describe('Numeric OCM station ID.'),
-  maxresults: pageLimitSchema(100).default(25)
-    .describe('Maximum comments to return, newest first. Max 100; larger values are clamped to 100.'),
+  id: z.int32().positive()
+    .describe('Numeric OCM station ID from openchargemap_find_stations stations[].id.'),
+  maxresults: pageLimitSchema(1000).default(25)
+    .describe('Maximum comments to return, newest first. Values above 1,000 clamp by default.'),
   offset: z.number().int().min(0).default(0)
     .describe('Comments to skip before the returned page, for reading past a truncated result. Repeat the same call with the nextOffset value the previous one reported. Ordering is newest-first and stable, but a check-in posted between pages shifts what a later offset lands on.'),
 })
@@ -443,7 +455,7 @@ z.object({
 })
 ```
 
-`totalCount` (comments on record, before the page was taken) via `ctx.enrich.total(n)`; truncation via `ctx.enrich.truncated({ shown, cap })` and `nextOffset` on the enrichment block. Empty `comments` is a valid, non-error result (the station exists but has no check-ins) — the description states that absence ≠ "works." `format()` renders the status/verified header, each comment as `[{dateCreated}] {user} ({commentType}, ★{rating}): {comment}`, the `reliabilityNote` when present, then attribution.
+`totalCount` (comments on record, before the page was taken) via `ctx.enrich.total(n)`; truncation via `ctx.enrich.truncated({ shown, cap })` and `nextOffset` on the enrichment block. Empty `comments` is a valid, non-error result (the station exists but has no check-ins) — the description states that absence ≠ "works." `format()` renders the status/verified header, each comment as `[{dateCreated}] {user} ({commentType}, ★{rating}): {comment}`, the `reliabilityNote` when present, then attribution. Both inline and paged comments render a supplied `checkinStatusId` even when the title is missing. An ID alone supplies no verdict. The reliability note covers the full history before slicing.
 
 **Errors:**
 
@@ -480,8 +492,9 @@ The resource twin of `openchargemap_get_station`. Read-only, stable-by-URI, usef
 | Aspect | Decision |
 |:-------|:---------|
 | URI template | `openchargemap://station/{id}` — `id` is the numeric OCM station ID. |
-| Params | `z.object({ id: z.string().regex(/^\d+$/).describe('Numeric OCM station ID.') })` |
-| Handler | Calls `OpenChargeMapService.getPoi(id, { includeComments: true })`. Returns the same record shape as `openchargemap_get_station`. Empty results raise `not_found` and unrelated records raise `upstream_unavailable`. |
+| Params | A digit string with numeric value at most 2,147,483,647. Leading zeros are valid. Zero still reaches station lookup. |
+| Handler | Calls `OpenChargeMapService.getPoi(id, { includeComments: true })`. Returns the same record shape as `openchargemap_get_station`. |
+| Errors | Share detail’s `not_found`, `auth_failed` and `upstream_unavailable` recovery hints. A permanent rejection such as HTTP 400 keeps its specific service hint and stays nonretryable. |
 | Pagination | None — single record. |
 | `list()` | Not provided — there is no meaningful bounded "all stations" list (the corpus is ~200k and geo-scoped); discovery is `openchargemap_find_stations`. |
 | Tool coverage | Fully covered by `openchargemap_get_station` — the resource is convenience only. |
@@ -495,11 +508,12 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 | Noun | OCM access | Tool(s) |
 |:-----|:-----------|:--------|
 | Stations (POI) — search | `GET /v3/poi?latitude=&longitude=&distance=&distanceunit=` (radius and bounding box) or `polyline=&distance=&distanceunit=KM` (route), then `&countrycode=&connectiontypeid=&minpowerkw=&operatorid=&dataproviderid=&usagetypeid=&levelid=&statustypeid=&maxresults=&compact=false&verbose=false&output=json` | `openchargemap_find_stations` |
+| Stations (POI) — country | `GET /v3/poi?countrycode=DE&sortby=id_asc` with optional `greaterthanid`, filters and page size plus one | `openchargemap_find_stations` |
 | Stations (POI) — single | `GET /v3/poi?chargepointid=<id>&includecomments=<bool>&output=json` (numeric ID only; UUID lookup returns random results — not supported) | `openchargemap_get_station`, `openchargemap://station/{id}` |
 | Comments / check-ins | **embedded in POI** via `&includecomments=true` → `UserComments[]` (no standalone `/v3/comments` GET — verified 404) | `openchargemap_get_station_comments`, `openchargemap_get_station`, `openchargemap_find_stations` (summary only) |
 | Reference data | bundled snapshot of `GET /v3/referencedata` (`ConnectionTypes`, `Operators`, `UsageTypes`, `StatusTypes`, `CurrentTypes`, `ChargerTypes`, `Countries`) + optional startup refresh | `openchargemap_lookup_reference` (+ internal labeling) |
 
-**OCM filter param names** (exact, for the service layer): `latitude`, `longitude`, `distance`, `distanceunit` (`KM`/`Miles`), `polyline` (an encoded polyline, route searches), `countrycode`, `connectiontypeid` (comma-joined for arrays), `operatorid`, `dataproviderid`, `usagetypeid`, `levelid`, `minpowerkw`, `statustypeid`, `maxresults`, `chargepointid`, `includecomments`, `compact`, `verbose`, `output=json`. Array filters serialize as comma-separated values.
+**OCM filter param names** (exact, for the service layer): `latitude`, `longitude`, `distance`, `distanceunit` (`KM`/`Miles`), `polyline` (an encoded polyline, route searches), `countrycode`, `sortby=id_asc`, `greaterthanid`, `connectiontypeid` (comma-joined for arrays), `operatorid`, `dataproviderid`, `usagetypeid`, `levelid`, `minpowerkw`, `statustypeid`, `maxresults`, `chargepointid`, `includecomments`, `compact`, `verbose`, `output=json`. Array filters serialize as comma-separated values.
 
 ---
 
@@ -510,8 +524,8 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 | # | Tool | Purpose |
 |:--|:-----|:--------|
 | 1 | `openstreetmap_search_places` (openstreetmap server) | "Ballard, Seattle" → `{lat: 47.6685, lon: -122.387}` |
-| 2 | `openchargemap_lookup_reference` | `category: "connectiontypes", query: "CCS"` → `connectiontypeid: [33, 32]` |
-| 3 | `openchargemap_find_stations` | coordinates + `connectiontypeid: [33, 32]` + `minpowerkw: 50` → ranked nearby DC fast stations |
+| 2 | `openchargemap_lookup_reference` | Query `connectiontypes` for CCS. Select ID 32 for a Type 1 vehicle in Seattle. |
+| 3 | `openchargemap_find_stations` | Supply the coordinates, `connectiontypeid: 32`, `minpowerkw: 50` and `sameConnection: true` so the compatible plug meets the threshold. |
 | 4 | `openchargemap_get_station_comments` | for the top candidate → confirm recent check-ins don't report a fault |
 
 ### Known station → full detail
@@ -520,7 +534,7 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 |:--|:-----|:--------|
 | 1 | `openchargemap_get_station` | `id: 145452, includeComments: true` → every connector + reliability note |
 
-`find_stations` is a single upstream call (the filtering is OCM-side), so no multi-call orchestration table is needed; the cross-server geocode step is the only "chain," documented in the description.
+Use `stations[].id` for detail and comments. A provider’s `dataProviderReference` and an operator’s `operatorReference` stay opaque, including leading zeros. An operator reference can identify a piece of equipment.
 
 ---
 
@@ -530,7 +544,7 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 
 **Bundle reference data for offline lookups.** A committed snapshot keeps name resolution available when `/referencedata` is down. An optional startup refresh (`OPENCHARGEMAP_REFERENCE_REFRESH`, default off) can pick up additions between releases.
 
-**Geocoding composes with `openstreetmap`, not rebuilt here.** OCM searches by lat/long + distance, bbox, or polyline, never place names. The companion `openstreetmap` server already provides `openstreetmap_search_places`; `find_stations` documents the two-step explicitly and `invalid_location`'s recovery points at it. No geocoding code, no place-name input — keeps the surface coordinate-native and honest about the boundary.
+**Geocoding.** Resolve place names through `openstreetmap_search_places` before spatial search. Country listings take an ISO alpha-2 code directly.
 
 **Reliability is surfaced as first-class output, not buried.** Registry `StatusType` can read "operational" while the charger is broken — the live probe confirmed a real station with status "Temporarily Unavailable" yet `IsOperational: true`, and "Unknown" (ID=0) carries **no** `IsOperational` field at all (the key is absent from the StatusType object, not null — verified). So: every station carries `status` + `isOperational` + `dateLastVerified`; `get_station` and `get_station_comments` compute a plain-prose `reliabilityNote` from observable facts (verification age, operational flag, fault-vs-positive comment counts); the `statustypeid` filter description warns the status is operator-reported and stale-prone. The note is honest signal — no synthetic confidence score (per the no-fabricated-signal rule), and it's omitted when there's nothing to flag.
 
@@ -558,8 +572,9 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 - **Coordinate-native — no place-name search.** Place names must be geocoded externally (`openstreetmap_search_places`). The server intentionally does not geocode.
 - **Connection-level power is frequently estimated or absent.** Many `PowerKW` values are OCM estimates ("kW power is an estimate based on the connection type" appears in connection comments) or null. `minpowerkw` filtering is only as good as the underlying data; treat power as approximate.
 - **Reference snapshot vintage.** Bundled reference data is a point-in-time snapshot (`REFERENCE_SNAPSHOT_DATE`). New operators or connector types added to OCM after it won't resolve until the snapshot is refreshed or `OPENCHARGEMAP_REFERENCE_REFRESH` is enabled. Connector types are near-static; the operator list grows slowly. `snapshotDate` reports the vintage of whichever set is actually in memory, paired with `source` (`live` | `bundled`) — `/referencedata` publishes no dataset date, `Last-Modified`, or `ETag`, so a successful refresh is dated by the moment it succeeded, and a failed one keeps the bundle's date rather than drifting forward.
-- **`maxresults` caps the page, not the corpus.** OCM ignores upstream offsets and publishes no match total. Every search requests 501 records: the first 500 form a fixed candidate pool; an additional sentinel only proves an upstream remainder and never enters normalization, local filters or counts. Pages share one ten-minute tenant cache entry independent of offset and page size. `totalCount` stays stable while cached, exact without a sentinel and a floor with one. The deepest usable offset is 499. The fixed pool increases bandwidth for the first small page but avoids overlapping refetches while paging. No byte cap changes the caller’s page size.
-- **Paged results can shift between calls.** Every search orders its fixed candidate pool the same way each time — by distance from the search point (a box's center), or along a route by `routeDistance`, then `offRouteDistance`, with station ID breaking ties — so a page is a stable slice of the pool. A route search's upstream order is newest-first with no distances, so a route search that finds the pool full may be missing older stations anywhere along the route. But OCM is edited continuously and results are cached for ten minutes, so a station added or removed between two fetches of the same search can move what a later `offset` lands on. Ordering is stable; membership is not.
+- **Spatial coverage.** OCM ignores upstream offsets and publishes no match total. Start at 500 candidates and expand to 2,000 then 5,000 when a page would exhaust the filtered pool, including on an exact fit. Request one extra record at each depth solely to detect a remainder. For a radius, discard known distances beyond the original boundary before counting, including the lookahead. Keep missing distances. Use the deepest tenant-cached pool regardless of page size. `totalCount` can increase on expansion and remains a lower bound while candidates remain unread. The maximum offset is 4,999. When no further retrieved match exists, omit `nextOffset` and disclose outstanding coverage limits.
+- **Ordering.** Sort radius and box candidates by unrounded distance then ID. Expand before exposing a split tie or relying on an uncertain ordering. OCM returns routes newest first, so a route with a remainder goes straight to the final depth before ordering by distance along the route, distance off it and ID. Older stations may still be missing anywhere along a partial route. Edits between requests can change membership.
+- **Country coverage.** Request one extra record beyond the page size, validate strictly increasing IDs and exclude the lookahead from local filters and counts. When another page exists, return the last examined ID as `nextAfterId`, even if local filters dropped every row. The cursor advances past placeholder coordinates, whose removal is disclosed. A short page alone cannot establish exhaustion.
 
 ---
 
@@ -570,7 +585,7 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 | Base URL | `https://api.openchargemap.io/v3` (override: `OPENCHARGEMAP_BASE_URL`) |
 | Auth | `X-API-Key: <key>` header on every request. Missing/invalid → **HTTP 403**. |
 | Output | Always `output=json&compact=false` for expanded objects. The candidate search uses `verbose=false`. Station detail and page comment lookups request `verbose=true` to retain explicit nulls. |
-| POI search params | `latitude`,`longitude`,`distance`,`distanceunit`(`KM`/`Miles`),`polyline`,`countrycode`,`connectiontypeid`,`operatorid`,`dataproviderid`,`usagetypeid`,`levelid`,`minpowerkw`,`statustypeid`,`maxresults`. A box is sent as its center and farthest-point radius, never as `boundingbox`; `minnumberofpoints` is not sent (OCM ignores it, so `minchargepoints` filters locally). |
+| POI search params | `latitude`,`longitude`,`distance`,`distanceunit`(`KM`/`Miles`),`polyline`,`countrycode`,`sortby`,`greaterthanid`,`connectiontypeid`,`operatorid`,`dataproviderid`,`usagetypeid`,`levelid`,`minpowerkw`,`statustypeid`,`maxresults`. A box is sent as its center and farthest-point radius, never as `boundingbox`; `minnumberofpoints` is not sent (OCM ignores it, so `minchargepoints` filters locally). |
 | Route search | `polyline` (encoded) + `distance` + `distanceunit=KM`. OCM buffers the polyline by `distance`/200 degrees, planar, and reads an omitted unit as miles, so the server sends a widened `distance` in km and narrows the results to the requested corridor by true great-circle distance. The request target is capped at 8,177 bytes (OCM's 8,192-byte request line), which bounds the polyline. |
 | Single POI | `chargepointid=<numeric>` ; `includecomments=true` to embed `UserComments[]` ; non-existent ID → HTTP 200 + `[]` |
 | Reference data | `GET /v3/referencedata` → object keyed by `ConnectionTypes`,`Operators`,`UsageTypes`,`StatusTypes`,`CurrentTypes`,`ChargerTypes`,`Countries`,… (bundled, not fetched per request) |
@@ -589,7 +604,7 @@ OCM v3 has two endpoints this server uses; reference data is bundled.
 
 ### Verified response field shapes
 
-**POI (station)** — top-level: `ID`, `UUID`, `DataProviderID`, `OperatorID`, `UsageTypeID`, `StatusTypeID` (absent when no status set), `DateLastVerified` (nullable), `IsRecentlyVerified`, `NumberOfPoints` (often null), `UsageCost` (often null), `GeneralComments` (absent when none — key not always present), `DateLastStatusUpdate` (nullable), nested `OperatorInfo{ID,Title,WebsiteURL,…}`, `UsageType{ID,Title,IsPayAtLocation,IsMembershipRequired,IsAccessKeyRequired}` (null/absent when no usage type), `StatusType{ID,Title,IsOperational(absent for Unknown/ID=0),IsUserSelectable}` (**entire key absent** when OCM has no status — not always present), `SubmissionStatus{ID,Title}`, `DataProvider{ID,Title,WebsiteURL,License}`, `AddressInfo{ID,Title,AddressLine1,Town,StateOrProvince,Postcode,CountryID,Country{ISOCode,Title,ContinentCode},Latitude,Longitude,ContactTelephone1,AccessComments,RelatedURL,Distance(absent for route searches, which carry no distance),DistanceUnit(int enum: 1=KM, 2=Miles)}`, `DateCreated`, `Connections[]`, `MediaItems[]` (null/absent when none), `UserComments[]` (requested with `includecomments=true`, sometimes also present on a candidate search that omits the flag). **`verbose=true` sends keys that `verbose=false` leaves out when null:** `GeneralComments`, `MediaItems`, `UserComments`, `NumberOfPoints`, `UsageCost`, `DateLastConfirmed`, `OperatorsReference`, `ParentChargePointID`, `PercentageSimilarity`, `MetadataValues`, plus extra AddressInfo fields (`AddressLine2`, `ContactEmail`, `ContactTelephone2`). Populated values are present either way. `OperatorInfo.IsPrivateIndividual` is true only for operator 44 ("(Private Residence/Individual)"); the contact fields are withheld for it.
+**POI (station)** — top-level: `ID`, `UUID`, `DataProviderID`, `DataProvidersReference`, `OperatorsReference`, `DatePlanned`, `OperatorID`, `UsageTypeID`, `StatusTypeID` (absent when no status set), `DateLastVerified` (nullable), `IsRecentlyVerified`, `NumberOfPoints` (often null), `UsageCost` (often null), `GeneralComments` (absent when none — key not always present), `DateLastStatusUpdate` (nullable), nested `OperatorInfo{ID,Title,WebsiteURL,…}`, `UsageType{ID,Title,IsPayAtLocation,IsMembershipRequired,IsAccessKeyRequired}` (null/absent when no usage type), `StatusType{ID,Title,IsOperational(absent for Unknown/ID=0),IsUserSelectable}` (**entire key absent** when OCM has no status — not always present), `SubmissionStatus{ID,Title}`, `DataProvider{ID,Title,WebsiteURL,License}`, `AddressInfo{ID,Title,AddressLine1,Town,StateOrProvince,Postcode,CountryID,Country{ISOCode,Title,ContinentCode},Latitude,Longitude,ContactTelephone1,AccessComments,RelatedURL,Distance(absent for route and country searches),DistanceUnit(int enum: 1=KM, 2=Miles)}`, `DateCreated`, `Connections[]`, `MediaItems[]` (null/absent when none), `UserComments[]` (requested with `includecomments=true`, sometimes also present on a candidate search that omits the flag). **`verbose=true` sends keys that `verbose=false` leaves out when null:** `GeneralComments`, `MediaItems`, `UserComments`, `NumberOfPoints`, `UsageCost`, `DateLastConfirmed`, `OperatorsReference`, `ParentChargePointID`, `PercentageSimilarity`, `MetadataValues`, plus extra AddressInfo fields (`AddressLine2`, `ContactEmail`, `ContactTelephone2`). Populated values are present either way. `OperatorInfo.IsPrivateIndividual` is true only for operator 44 ("(Private Residence/Individual)"); the contact fields are withheld for it.
 
 **Connection** — `ID`, `ConnectionTypeID`, `ConnectionType{ID,Title,FormalName(nullable)}`, `LevelID`, `Level{ID,Title,IsFastChargeCapable,Comments}`, `Amps`(nullable), `Voltage`(nullable), `PowerKW`(nullable), `CurrentTypeID`, `CurrentType{ID,Title,Description}`, `Quantity`(nullable), `Comments`(nullable).
 
@@ -633,7 +648,7 @@ Open Charge Map combines data from providers with different license terms. Stati
 | 2026-06-13 | Display identity = hyphenated machine name `openchargemap-mcp-server` everywhere | Fleet rule — `createApp` `title`, manifest `display_name`, docs headers all use the machine name; Title Case is a known agent failure mode. `description` derives from package.json (not duplicated into the identity block). |
 | 2026-11-19 | `get_station` withholds all six contact fields (`contactPhone`, `contactPhoneSecondary`, `relatedUrl`, `operatorWebsite`, `operatorPhone`, `operatorFaultReportEmail`) when `OperatorInfo.IsPrivateIndividual` is true | Only operator 44 ("(Private Residence/Individual)") carries the flag, and its records hold a household's phone or email. Dropping them at the normalizer keeps a private person's contact details out of both output surfaces. |
 | 2026-11-19 | Search text lists provider license terms once per page in a closing `Data providers:` block keyed by provider ID | A page of stations from one provider repeated identical license text per row. Titles are not unique (six duplicate provider titles, e.g. Petite Borne with IDs 62 and 120, carry different terms), so the ID is the key; a station whose terms differ from the entry already listed under its ID keeps its terms inline, so no station's license drops out of the text. |
-| 2026-11-19 | `lookup_reference` matches by word start with four ranked tiers (alias, exact, whole words, word start), per-category aliases, and a Unicode-aware fold; no query length cap | Substring matching put Ukraine beside the UK and Australia under "US"; an ASCII-only fold made Cyrillic, Greek, and Arabic operator titles unfindable. Aliases cover connectors, countries, and charge levels because agents name all three. Matcher cost is linear in query length, and a cap would reject queries that resolve correctly. |
+| 2026-11-19 | `lookup_reference` matches by word start with four ranked tiers (alias, exact, whole words, word start), per-category aliases, and a Unicode-aware fold; no query length cap | Substring matching put Australia under "US"; an ASCII-only fold made Cyrillic, Greek, and Arabic operator titles unfindable. Aliases cover connectors, countries, and charge levels because agents name all three. Matcher cost is linear in query length, and a cap would reject queries that resolve correctly. |
 | 2026-11-19 | A bounding box is searched as a radius from its center out to its farthest point, then narrowed to the box locally; OCM's `boundingbox` parameter is not sent | OCM evaluates `boundingbox` as a geodesic polygon whose east–west edges bow poleward, so it returns stations outside a wide box, misses some inside it, and reads a box crossing ±180° as its complement. Searching from the center also gives every station a distance and a nearest-first order. |
 | 2026-11-19 | The search radius sent to OCM is scaled by 6378.1/6371 | OCM reports distances over a 6371 km Earth but hands its search distance to MongoDB's `$nearSphere`, which converts it over 6378.1 km. Sent as-is, a radius reaches 0.11% short of itself and omits stations OCM reports just inside it. |
 | 2026-11-19 | A truncated radius or box search reports how far the pool reaches; for a box the clause names its farthest point, not a corner | The reach is the farthest retrieved record, floored so it never claims coverage past one. A box wider than 180° is farthest at the midpoint of an east or west edge (a turning point of the great-circle distance), not at a corner, so "corner" would be wrong. |
@@ -649,6 +664,11 @@ Open Charge Map combines data from providers with different license terms. Stati
 | 2026-11-19 | Route `routeDistance`/`offRouteDistance`, and search `distance` in every mode, are rounded to hundredths in `structuredContent`; the pool sorts on the rounded values | `structuredContent` and the rendered text carry the same value, and a page's order never contradicts the numbers beside it. |
 | 2026-12-14 | Mask detected phone numbers and email addresses in `address.accessComments`, `usageCost` and `generalComments` when `OperatorInfo.IsPrivateIndividual` is true | A household can put contact details in free text. Masking before caching preserves pricing and access instructions across tools and the station resource. The search and detail cache keys changed to bypass older records. |
 | 2026-12-14 | Filter by provider upstream and fetch comment summaries only for the requested page | Filtering after the candidate limit would miss stations. Fetching check-ins before paging would retrieve histories for stations the caller never sees. |
+| 2026-12-14 | Select reference IDs by equipment and region, superseding the blanket CCS advice of 2026-10-25 | A lookup can return several connector variants or related standards. OR-matching all of them can select incompatible stations. |
+| 2026-12-14 | Grow spatial pools on demand and order radius and box results before rounding | The upstream offset is ineffective and display precision can hide differences across page boundaries. The raw-distance order supersedes the rounded radius and box order of 2026-11-19. |
+| 2026-12-14 | Page country listings by examined ID | A local filter can remove the last returned row or an entire page. Continuing from the last examined ID preserves progress. |
+| 2026-12-14 | Keep connection matching opt-in and distinguish reported, estimated and unknown capacity | A fast connector can be incompatible, and connector quantities do not establish how many cars can charge at once. |
+| 2026-12-14 | Withhold private messaging links alongside phone numbers and email addresses before caching | Access notes, costs and comments can contain direct contact details. |
 
 ---
 
@@ -673,7 +693,7 @@ Open Charge Map combines data from providers with different license terms. Stati
 | 11 | **`UsageType` extra fields documented** — `IsPayAtLocation`, `IsMembershipRequired`, `IsAccessKeyRequired` | Verified: `UsageType` object in response includes these three boolean fields. Added to `find_stations` output schema and API Reference response shapes. |
 | 12 | **Detail calls use `verbose=true`** | `verbose=true` sends keys that `verbose=false` omits when null; populated values are present either way. Updated Services section (`getPoi` uses `verbose=true`), `get_station` output descriptions, and API Reference Output row. Decisions Log entry added. |
 | 13 | **`get_station_comments` `maxresults` behavior clarified** | The OCM API returns all embedded `UserComments[]` via `includecomments=true` — there is no server-side comment pagination. The handler trims to `maxresults` client-side. Added a "Note on `maxresults`" block to the tool detail section. |
-| 14 | **Large-int ID fallback behavior noted** | Verified: very large IDs (e.g., 9999999999) cause the OCM API to return a 100-item default listing rather than `[]`. IDs in the normal numeric range (up to ~9 digits) correctly return `[]` for non-existent stations. Not-found detection by empty array is correct for realistic usage. Noted in Design Decisions empty-results entry. |
+| 14 | **Station and filter ID range** | OCM parses signed 32-bit IDs and can silently ignore an out-of-range value. Reject overflow before fetching, including an invalid member beside valid alternatives. |
 
 ### Non-changes (confirmed correct)
 

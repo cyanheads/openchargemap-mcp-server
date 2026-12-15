@@ -35,9 +35,9 @@ EV charging stations worldwide from Open Charge Map. Search by location, connect
 
 | Tool | Description |
 |:---|:---|
-| `openchargemap_find_stations` | Search near a point, inside a box or along a route. Filter by connector, power, network, data provider, usage, status and charge points. Optionally include a comment summary for each station. |
+| `openchargemap_find_stations` | Search near a point, inside a box, along a route or across a country. Filter by connector, power, network, data provider, usage, status and charge points. Optionally include a comment summary for each station. |
 | `openchargemap_get_station` | Full record for one station by numeric OCM ID — every connection, operator, access rules, charge points, cost, contact details, media, and a computed reliability note. |
-| `openchargemap_lookup_reference` | Resolve connector/operator/usage/status/country names to the integer filter IDs `find_stations` needs. Served from a bundled snapshot — offline and instant. |
+| `openchargemap_lookup_reference` | Resolve names to connector, operator, usage, status and level IDs or country codes from an in-memory snapshot. |
 | `openchargemap_get_station_comments` | Community check-ins for one station alongside the registry status and last-verified date, so registry-vs-reality mismatch is visible. |
 
 ### Resources
@@ -47,19 +47,34 @@ EV charging stations worldwide from Open Charge Map. Search by location, connect
 | `openchargemap://station/{id}` | Full station record (with community comments) by numeric OCM ID — the URI-addressable twin of `openchargemap_get_station`. |
 | `skill://openchargemap-guide/SKILL.md` | Guide to recommending compatible, accessible chargers, assessing reliability evidence, and checking search coverage. Also ships with plugin, npm, Docker, and MCPB installs. |
 
-All station data is also reachable via the tools; the station corpus (~200k locations, geo-scoped) isn't exposed as a listable resource, and reference data is served by `openchargemap_lookup_reference` rather than a resource.
+Use `openchargemap_find_stations` to discover station IDs. The station resource serves one record at a time. Reference data is available through `openchargemap_lookup_reference`.
 
 ## Capability reference
 
 ### `openchargemap_find_stations` <sub>tool</sub>
 
-- Choose exactly one area. Use a center (`latitude`, `longitude`) and `distance`, a `boundingbox`, or a `route` (2–500 `{latitude, longitude}` points in travel order, with `distance` as the corridor half-width). Distances use `KM` or `Miles` and have a maximum of 500. Optionally set `countrycode` (ISO 3166-1 alpha-2), `minpowerkw` and `minchargepoints`.
-- Resolve `connectiontypeid`, `operatorid`, `usagetypeid`, `levelid` and `statustypeid` with `openchargemap_lookup_reference`. Each accepts one ID or an OR-matched array. For `dataproviderid`, take `dataProviderId` from station records. Open Charge Map applies the provider filter (one positive ID or up to 10 alternatives) independently of the operator before limiting results.
-- Radius and box searches return stations nearest the search point first (a box's center), each with its `distance`. A box may span ±180° longitude (`sw_lng` greater than `ne_lng`). Route searches return stations in route order, each with `routeDistance` (along the route) and `offRouteDistance` (off it); each leg must span less than 180° of longitude
-- `maxresults` caps the page (default 25, max 200) and `offset` pages through a fixed cached pool of up to 500 candidates per search. A 501st record only detects an upstream remainder: `totalCount` is exact without that sentinel and a floor when it is present; the `notice` says which, and for a radius or box how far the pool reaches
-- Each station carries `usageTypeId`, `usageCost` when on record, `address.line2`, and `dataProviderId`; the text output lists provider license terms once per page, keyed by provider ID
-- Set `includeCommentSummary: true` to make one extra request for the page’s station IDs. Each search reads fresh summaries, so they can differ from station details or comments cached for up to ten minutes. `commentCount` includes check-ins without text. Zero means no comments on record. A null count and a notice mean the summary was unavailable. `latestCommentDate` and `latestCheckinStatus` refer to the same, most recent dated comment. An undated history has neither value, and a missing outcome stays null even if an older check-in has one.
-- No matches returns a successful empty list with search recovery guidance. Unknown country codes are not applied and are disclosed in the summary and notice. Fails with `invalid_location` (no search area, half a center, a `boundingbox` or `route` beside another location, a route leg spanning 180° of longitude or more, a corridor that would cross a pole or ±180°, or a request over 8,177 bytes), `auth_failed`, or `upstream_unavailable`
+Choose a search area. For a radius or route, `distance` defaults to 25 and cannot exceed 500. Use `distanceUnit` to select `KM` (default) or `Miles`.
+
+| Area | Input and ordering | Continuation |
+|:---|:---|:---|
+| Radius | `latitude` and `longitude`. Nearest first by unrounded distance. | Pass `nextOffset` as `offset`. |
+| Box | `boundingbox`. Nearest to the center first. A box with `sw_lng` greater than `ne_lng` crosses ±180°. An explicit `distance` is ignored with a notice. | Pass `nextOffset` as `offset`. |
+| Route | `route` takes 2–500 `{latitude, longitude}` points in travel order. Each leg spans less than 180° of longitude. `distance` sets the corridor half-width. Rows show `routeDistance` along the route and `offRouteDistance` from it. | Pass `nextOffset` as `offset`. |
+| Country | A recognized `countrycode` alone, e.g. `DE`. Ascending OCM station ID, without distance. | Pass `nextAfterId` as `afterId` even on an empty page. Keep `offset` at zero. |
+
+`maxresults` sets the page size (default 25, maximum 800). Keep the area and filters fixed between pages.
+
+- **Spatial searches** start with 500 candidates and can expand to 2,000 or 5,000. `totalCount` counts matches in the retrieved pool and can grow as you page. Follow `nextOffset` while present. If `truncated` remains true without a continuation, read the coverage notice before reporting a count. Narrow the area or add filters to look beyond the pool.
+- **Country searches** examine up to one page of records before local filtering. `totalCount` counts returned rows on this page only. The cursor advances past the last examined ID, so a short or empty page can still have a successor. A notice reports records dropped for placeholder coordinates.
+
+Resolve `connectiontypeid`, `operatorid`, `usagetypeid`, `levelid` and `statustypeid` with `openchargemap_lookup_reference`. Each accepts one ID or an array of alternatives. Select only the variants you want, e.g. `[32, 33]` for either CCS standard. For `dataproviderid`, use `dataProviderId` from a station record. OCM applies this filter (one positive ID or up to ten alternatives) independently of the operator before limiting results.
+
+- By default, different connections at a station can satisfy the connector, `minpowerkw` and level filters. Set `sameConnection: true` to require one connection to meet all supplied criteria. The result still lists every connection at that station.
+- With `minchargepoints`, each row includes `chargePointBasis`. A `reported` point count takes precedence over an `estimated` sum of known connector quantities. Stations with neither stay in the results as `unknown`. `unknownCapacityCount` covers the same set as `totalCount`.
+- Station rows include `usageTypeId`, `usageCost`, `address.line2`, `dataProviderId`, `dataProviderReference`, `operatorReference` and `datePlanned` when supplied. A planned commissioning date can pass before a site opens. Text lists shared provider license terms once per page, keyed by provider ID.
+- Set `includeCommentSummary: true` for a fresh lookup of the page’s station IDs. Results can differ from detail or comments cached for up to ten minutes. `commentCount` includes check-ins without text. Zero means no comments on record. A null count and a notice mean the summary was unavailable, including when the ID list exceeds the request length limit. `latestCommentDate` and `latestCheckinStatus` refer to the same, most recent dated comment. An undated history has neither value, and a missing outcome stays null even if an older check-in has one.
+
+A spatial search can also specify an ISO 3166-1 alpha-2 `countrycode`. An unrecognized code leaves the spatial search unrestricted with a notice. As the sole location it fails with `invalid_location`. That error also covers missing or conflicting locations, a partial center, an incompatible cursor or offset, a route leg spanning at least 180° of longitude, a corridor crossing a pole or ±180°, and an encoded search request over 8,177 bytes. No matches returns an empty list with recovery guidance. Other errors include `auth_failed` and `upstream_unavailable`.
 
 ---
 
@@ -72,14 +87,15 @@ All station data is also reachable via the tools; the station corpus (~200k loca
 
 ### `openchargemap_lookup_reference` <sub>tool</sub>
 
-- `category` (`connectiontypes`, `operators`, `usagetypes`, `statustypes`, `currenttypes`, `levels`, `countries`) plus an optional case-insensitive `query` naming a title, code, or alias (`"CCS"`, `"Tesla Supercharger"`, `"FR"`, `"UK"`, `"DC fast"`); each query word must start a word of the title, never match the middle of one; omit `query` to browse the category (`limit` max 100, default 25, paged via `offset`/`nextOffset`)
-- Returns the matching `id`(s), the `filterParam` they feed into `openchargemap_find_stations`, and `source` (`live` or `bundled`) with a `snapshotDate` — answered offline from the bundled snapshot unless `OPENCHARGEMAP_REFERENCE_REFRESH` refreshed it at startup. A miss returns a successful empty list with spelling/browse guidance
+- Choose a `category` (`connectiontypes`, `operators`, `usagetypes`, `statustypes`, `currenttypes`, `levels`, `countries`). A case-insensitive `query` can name a title, code or alias (`"CCS"`, `"Tesla Supercharger"`, `"FR"`, `"UK"`, `"DC fast"`). Words match at word starts. In multiword queries a numeric word must match a complete number, so `BS 136` misses `BS1363`. A single number can match a prefix, e.g. `177` for J1772.
+- Omit `query` to browse (`limit` defaults to 25, maximum 2,000). Pass `nextOffset` as `offset`. A miss returns an empty list with spelling or browse guidance.
+- Use `filterParam` to place selected IDs in a station search. Countries supply `isoCode` for `countrycode`. Current types have no direct search filter. Read `source` (`live` or `bundled`) and `snapshotDate` to check the age of the reference data.
 
 ---
 
 ### `openchargemap_get_station_comments` <sub>tool</sub>
 
-- Check-ins for one station by numeric OCM `id`, newest first, each with rating, date, and recorded outcome — `maxresults` caps the page (default 25, max 100), paged via `offset`/`nextOffset`; `totalComments` counts the station's whole set, and `reliabilityNote`'s fault ratio is computed over all of it
+- Check-ins for one station by numeric OCM `id`, newest first, with rating, date and recorded outcome when available. A check-in can have only a numeric `checkinStatusId`. Page with `maxresults` (default 25, maximum 1,000) and `offset`/`nextOffset`. `totalComments` counts the whole history, and `reliabilityNote` uses all visits even on a partial page.
 - Returns the registry status, `isOperational`, and `dateLastVerified` beside the comments; an empty `comments: []` is not an error (no reports is not evidence the charger works); fails with `not_found`, `auth_failed`, or `upstream_unavailable`
 
 ---
@@ -87,7 +103,7 @@ All station data is also reachable via the tools; the station corpus (~200k loca
 ### `openchargemap://station/{id}` <sub>resource</sub>
 
 - Full record for one station by numeric OCM ID, community comments always included — the URI-addressable twin of `openchargemap_get_station`, cached for 600 seconds, and not listable
-- Fails with `not_found` when the ID doesn't resolve to a station
+- The ID accepts digits through `2147483647`, including leading zeros. An unresolved station returns `not_found`. Authentication failures (`auth_failed`) and upstream errors (`upstream_unavailable`) include recovery hints.
 
 ## Features
 
@@ -99,8 +115,8 @@ Open Charge Map-specific:
 - Reference data (connectors, operators, usage/status types, countries) bundled as an offline snapshot — name→ID resolution needs no live `/referencedata` call, with an optional startup refresh to prevent drift
 - Curated aliases for connectors (`CCS`, `NACS`/`Tesla`/`Supercharger`, `J1772`, `Type 2`, `CHAdeMO`), countries (`UK`, `USA`, `Holland`), and charge levels (`DC fast`) so the names agents actually use resolve to the right IDs; matching is word-start and Unicode-aware, so `US` never lands inside `Australia`
 - Geocoding intentionally delegated — the server is coordinate-native and composes with any geocoding MCP server (e.g. the `openstreetmap` server's `openstreetmap_search_places`) rather than rebuilding place-name lookup
-- Use a station’s numeric OCM `id` from `openchargemap_find_stations` for both detail and comments. Either tool also accepts `stationid` or `ocmid` alone. Sending more than one identifier key fails with `invalid_arguments`. UUID lookup is unsupported. If a nonempty OCM response contains no matching station or conflicting details for the same ID, the server reports `upstream_unavailable` and leaves the response out of the cache.
-- For records marked `IsPrivateIndividual`, the server withholds structured contact fields and replaces detected phone numbers and email addresses with `[contact withheld]` in access notes, usage costs and general comments. This applies to searches, station detail and the station resource.
+- Use the numeric OCM `stations[].id` from `openchargemap_find_stations` for detail and comments. Either tool also accepts `stationid` or `ocmid` alone. Multiple identifier keys fail with `invalid_arguments`. Station and filter IDs are bounded at 2,147,483,647. An out-of-range member invalidates the entire filter. UUID lookup is unsupported. An unrelated or conflicting station response fails with `upstream_unavailable` and stays out of the cache.
+- For records marked `IsPrivateIndividual`, the server withholds structured contact fields and replaces detected phone numbers, email addresses and messaging links with `[contact withheld]` in access notes, usage costs and general comments. This applies to search, detail and the station resource.
 
 Agent-friendly output:
 
@@ -231,8 +247,8 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 |:---|:---|:---|
 | `OPENCHARGEMAP_API_KEY` | **Required.** Open Charge Map API key, sent as the `X-API-Key` header. Free signup at [openchargemap.org](https://openchargemap.org/site/profile/applications). | — |
 | `OPENCHARGEMAP_BASE_URL` | OCM API base URL. Override for a private mirror or testing. | `https://api.openchargemap.io/v3` |
-| `OPENCHARGEMAP_REFERENCE_REFRESH` | When `true`, refresh reference data from the live `/referencedata` endpoint at startup, falling back to the bundled snapshot on failure. When `false`, stay fully offline on the bundled snapshot. | `false` |
-| `OPENCHARGEMAP_CLAMP_LIMITS` | Clamp oversized positive integer page sizes to the tool maximum (stations 200, comments/reference 100), with a notice, log and `openchargemap.pagination.clamps` counter. `false` restores rejection. Zero, negative and fractional sizes always reject. | `true` |
+| `OPENCHARGEMAP_REFERENCE_REFRESH` | At startup, load all seven categories from `/referencedata` only if the full response validates. Keep the bundled snapshot and its date on failure. With refresh off, reference lookups use only the bundle. | `false` |
+| `OPENCHARGEMAP_CLAMP_LIMITS` | Clamp oversized positive integer page sizes to 800 stations, 1,000 comments or 2,000 reference entries, with a notice, log and `openchargemap.pagination.clamps` counter. `false` restores rejection. Zero, negative and fractional sizes always reject. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for the HTTP server. | `3010` |
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |

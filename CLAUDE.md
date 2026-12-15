@@ -256,16 +256,22 @@ src/
     ocm-reference-data.ts               # Bundled OCM reference snapshot (offline ID resolution)
   services/
     openchargemap/
-      openchargemap-service.ts          # OCM POI API client (retry + session cache)
+      openchargemap-service.ts          # OCM POI API client (retry, tenant cache, spatial pools and country cursors)
       attribution.ts                    # Provider-specific attribution + reliability-note helper
+      comment-summary.ts                # Per-station comment counts and most recent dated outcome
+      mask-private-contacts.ts          # Redact private contact details before caching
+      search-filters.ts                 # Connection matching and charge-point evidence
       search-geometry.ts                # Bounding-box center, farthest point, and membership
       route-geometry.ts                 # Route corridor buffer, polyline encoding, station position along a route
       types.ts                          # Domain types
     reference-data/
       reference-data-service.ts         # Snapshot load, lookup indices, curated aliases, optional refresh
+      parse-reference-data.ts           # Shared startup and bundle validation
       types.ts                          # Domain types
   mcp-server/
+    station-errors.ts                   # Detail, comments and station resource recovery hints
     tools/definitions/
+      _page-limit.ts                    # Page-size validation, notices and clamp telemetry
       _station-schema.ts                # Shared station/connection/comment schema + renderers
       *.tool.ts                         # Tool definitions (find / get / lookup / comments)
     resources/definitions/

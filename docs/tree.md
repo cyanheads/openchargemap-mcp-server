@@ -1,6 +1,6 @@
 # openchargemap-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 00:14:56
+Generated on: 2026-12-15 05:50:16
 
 ```text
 openchargemap-mcp-server/
@@ -151,14 +151,15 @@ openchargemap-mcp-server/
 │   │   ├── resources/
 │   │   │   └── definitions/
 │   │   │       └── station.resource.ts
-│   │   └── tools/
-│   │       └── definitions/
-│   │           ├── _page-limit.ts
-│   │           ├── _station-schema.ts
-│   │           ├── find-stations.tool.ts
-│   │           ├── get-station-comments.tool.ts
-│   │           ├── get-station.tool.ts
-│   │           └── lookup-reference.tool.ts
+│   │   ├── tools/
+│   │   │   └── definitions/
+│   │   │       ├── _page-limit.ts
+│   │   │       ├── _station-schema.ts
+│   │   │       ├── find-stations.tool.ts
+│   │   │       ├── get-station-comments.tool.ts
+│   │   │       ├── get-station.tool.ts
+│   │   │       └── lookup-reference.tool.ts
+│   │   └── station-errors.ts
 │   ├── services/
 │   │   ├── openchargemap/
 │   │   │   ├── attribution.ts
@@ -166,9 +167,11 @@ openchargemap-mcp-server/
 │   │   │   ├── mask-private-contacts.ts
 │   │   │   ├── openchargemap-service.ts
 │   │   │   ├── route-geometry.ts
+│   │   │   ├── search-filters.ts
 │   │   │   ├── search-geometry.ts
 │   │   │   └── types.ts
 │   │   └── reference-data/
+│   │       ├── parse-reference-data.ts
 │   │       ├── reference-data-service.ts
 │   │       └── types.ts
 │   └── index.ts
@@ -180,6 +183,7 @@ openchargemap-mcp-server/
 │   │   └── openchargemap-response.fuzz.test.ts
 │   ├── integration/
 │   │   ├── private-contacts.test.ts
+│   │   ├── station-read.test.ts
 │   │   ├── tool-boundary.test.ts
 │   │   └── tool-contract.test.ts
 │   ├── prompts/
