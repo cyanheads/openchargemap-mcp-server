@@ -25,6 +25,7 @@ await createApp({
   // prompt. Declared in src/ rather than left to MCP_SESSION_MODE, which the container and
   // .env.example both already pin to the same value.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [findStations, getStation, lookupReference, getStationComments],
   resources: [stationResource],
   skills: fileURLToPath(new URL('../skills/', import.meta.url)),

@@ -12,9 +12,6 @@
     ],
     "ignorePatterns": []
   },
-  "outdated": {
-    "allowlist": ["vitest", "@vitest/coverage-istanbul"]
-  },
   "lint": {},
   "packaging": {
     "pluginManifests": true
