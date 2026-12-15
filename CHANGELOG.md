@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-12-14
+
+Filter stations by data provider and see the latest community check-in alongside each search result.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-19
 
 Route search along a polyline, bounding boxes that search outward from their center, a stable result order, and word-start reference lookups.
