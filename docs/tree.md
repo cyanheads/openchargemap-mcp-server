@@ -1,6 +1,6 @@
 # openchargemap-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 05:50:16
+Generated on: 2026-12-15 06:23:49
 
 ```text
 openchargemap-mcp-server/
@@ -26,6 +26,7 @@ openchargemap-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   └── design.md

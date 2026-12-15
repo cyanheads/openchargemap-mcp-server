@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-14 · ⚠️ Breaking
+
+Page through a country’s charging stations by ID and require a single connection to meet the requested power, plug and level. Remove IDs above 2147483647 before searching.
+
 ## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-12-14
 
 Filter stations by data provider and see the latest community check-in alongside each search result.
