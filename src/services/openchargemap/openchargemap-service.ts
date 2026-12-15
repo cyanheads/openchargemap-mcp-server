@@ -5,11 +5,12 @@
  * both carry every populated field. Failed requests are translated to contract reasons
  * (`auth_failed` for 401/403, `upstream_unavailable` otherwise, retryable only for transient
  * failures — see `translateFetchError`) so calling tools surface a stable `data.reason`; one
- * deadline bounds each fetch's whole retry ladder.
+ * deadline bounds a search and its optional comment batch, including retries.
  * @module services/openchargemap/openchargemap-service
  */
 
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   invalidParams,
@@ -28,6 +29,8 @@ import {
 import type { ServerConfig } from '@/config/server-config.js';
 import { getReferenceDataService } from '@/services/reference-data/reference-data-service.js';
 import { isPlaceholderCoordinate } from './attribution.js';
+import { type CommentSummary, commentSummary } from './comment-summary.js';
+import { maskPrivateContacts } from './mask-private-contacts.js';
 import { corridorBuffer, encodePolyline, routeGeometry } from './route-geometry.js';
 import { boxCircle, boxContains } from './search-geometry.js';
 import type {
@@ -63,11 +66,15 @@ function distanceUnitLabel(raw: number | null | undefined): 'KM' | 'Miles' | und
   return;
 }
 
-/** Serialize an array filter to a comma-joined string, or a scalar as-is. */
-function joinFilter(value: number | number[] | undefined): string | undefined {
-  if (value === undefined) return;
-  return Array.isArray(value) ? value.join(',') : String(value);
-}
+/** OCM accepts a single integer or a comma-separated list for each ID filter. */
+const ID_FILTERS = [
+  'connectiontypeid',
+  'operatorid',
+  'dataproviderid',
+  'usagetypeid',
+  'levelid',
+  'statustypeid',
+] as const;
 
 /**
  * True when a decoded `/v3/poi` array member is readable as a POI record. Deliberately shallow —
@@ -341,8 +348,8 @@ function farthestDistance(pool: RawPoi[]): number | undefined {
 /** Bounds one request to Open Charge Map, headers and body together. */
 const REQUEST_TIMEOUT_MS = 15_000;
 
-/** Bounds one fetch's whole retry ladder, so a hung upstream fails before a 60 s client gives up. */
-const RETRY_DEADLINE_MS = 50_000;
+/** Budget across all OCM requests for one tool call, including retries. */
+export const OCM_DEADLINE_MS = 50_000;
 
 /**
  * Hash a composed cache key to a storage-safe token. The framework's key validator allows only
@@ -365,10 +372,14 @@ export class OpenChargeMapService {
    * past {@link MAX_REQUEST_TARGET_BYTES}, fails `invalid_location` before any request; a route
    * search Open Charge Map does not answer within the request timeout fails at once, not retried.
    */
-  async searchPois(params: SearchPoiParams, ctx: Context): Promise<SearchPoiResult> {
+  async searchPois(
+    params: SearchPoiParams,
+    ctx: Context,
+    deadlineAtMs = Date.now() + OCM_DEADLINE_MS,
+  ): Promise<SearchPoiResult> {
     const candidateCap = MAX_SEARCH_WINDOW;
-    // v3: earlier pools held bounding boxes in Open Charge Map's spatial-index order, without distances.
-    const key = cacheKey('search-v3', { ...params, candidateCap });
+    // Earlier search and detail entries may contain unmasked household contacts.
+    const key = cacheKey('search-v4', { ...params, candidateCap });
     const cached = await ctx.state.get<SearchPoiResult>(key);
     if (cached) {
       ctx.log.debug('OCM search cache hit', { key });
@@ -391,6 +402,7 @@ export class OpenChargeMapService {
       url,
       'searchPois',
       ctx,
+      deadlineAtMs,
       params.location.mode === 'route' ? routeTimedOut : undefined,
     );
     const pool = raw.slice(0, candidateCap);
@@ -419,6 +431,31 @@ export class OpenChargeMapService {
     return result;
   }
 
+  /** Join only the sliced page. OCM may reorder or omit requested IDs and defaults to 100 results. */
+  async withCommentSummaries(
+    page: NormalizedStation[],
+    ctx: Context,
+    deadlineAtMs: number,
+  ): Promise<(NormalizedStation & CommentSummary)[]> {
+    const ids = new Set(
+      page.map(({ id }) => id).filter((id) => Number.isSafeInteger(id) && id > 0),
+    );
+    const summaries = new Map<number, CommentSummary>();
+    if (ids.size) {
+      const url = this.buildDetailUrl([...ids], true);
+      const batch = await this.fetchPois(url, 'commentSummaries', ctx, deadlineAtMs);
+      for (const { ID, UserComments } of batch) {
+        if (ID === undefined || !ids.has(ID)) continue;
+        // A duplicate record makes the station's list ambiguous.
+        summaries.set(ID, commentSummary(summaries.has(ID) ? undefined : UserComments));
+      }
+    }
+    return page.map((station) => ({
+      ...station,
+      ...(summaries.get(station.id) ?? commentSummary(undefined)),
+    }));
+  }
+
   /**
    * Fetch a single station's full record by numeric OCM ID (`verbose=true`).
    * Returns `null` when OCM responds HTTP 200 with `[]` (no such station) — the caller throws
@@ -429,7 +466,7 @@ export class OpenChargeMapService {
     options: { includeComments: boolean },
     ctx: Context,
   ): Promise<NormalizedStationDetail | null> {
-    const key = cacheKey('poi', { id, includeComments: options.includeComments });
+    const key = cacheKey('poi-v2', { id, includeComments: options.includeComments });
     const cached = await ctx.state.get<NormalizedStationDetail | 'EMPTY'>(key);
     if (cached === 'EMPTY') return null;
     if (cached) {
@@ -439,12 +476,27 @@ export class OpenChargeMapService {
 
     const url = this.buildDetailUrl(id, options.includeComments);
     const raw = await this.fetchPois(url, 'getPoi', ctx);
-    const [first] = raw;
-    if (!first) {
+    if (raw.length === 0) {
       await ctx.state.set(key, 'EMPTY', { ttl: CACHE_TTL_SECONDS });
       return null;
     }
-    const station = this.normalizeStationDetail(first, options.includeComments);
+    // OCM can ignore chargepointid and return the default page. Only [] proves absence.
+    let station: NormalizedStationDetail | undefined;
+    for (const poi of raw) {
+      if (poi.ID !== id) continue;
+      const detail = this.normalizeStationDetail(poi, options.includeComments);
+      if (station && !isDeepStrictEqual(station, detail)) {
+        throw this.malformedResponse(
+          'Open Charge Map returned multiple records with conflicting details for the requested ID.',
+        );
+      }
+      station = detail;
+    }
+    if (!station) {
+      throw this.malformedResponse(
+        'Open Charge Map returned no matching station in a nonempty response. The requested station’s existence is unknown.',
+      );
+    }
     await ctx.state.set(key, station, { ttl: CACHE_TTL_SECONDS });
     return station;
   }
@@ -470,27 +522,22 @@ export class OpenChargeMapService {
     // present or absent, the same records come back in the same order). `meetsMinChargePoints`
     // carries that contract instead.
 
-    const conn = joinFilter(params.connectiontypeid);
-    if (conn) qs.set('connectiontypeid', conn);
-    const op = joinFilter(params.operatorid);
-    if (op) qs.set('operatorid', op);
-    const usage = joinFilter(params.usagetypeid);
-    if (usage) qs.set('usagetypeid', usage);
-    const level = joinFilter(params.levelid);
-    if (level) qs.set('levelid', level);
-    const status = joinFilter(params.statustypeid);
-    if (status) qs.set('statustypeid', status);
+    for (const key of ID_FILTERS) {
+      const value = params[key]?.toString();
+      if (value) qs.set(key, value);
+    }
 
     return `${this.serverConfig.baseUrl}/poi?${qs.toString()}`;
   }
 
-  private buildDetailUrl(id: number, includeComments: boolean): string {
+  private buildDetailUrl(id: number | number[], includeComments: boolean): string {
     const qs = new URLSearchParams({
       output: 'json',
       compact: 'false',
       verbose: 'true',
       chargepointid: String(id),
     });
+    if (Array.isArray(id)) qs.set('maxresults', String(id.length));
     if (includeComments) qs.set('includecomments', 'true');
     return `${this.serverConfig.baseUrl}/poi?${qs.toString()}`;
   }
@@ -506,14 +553,18 @@ export class OpenChargeMapService {
    */
   private async fetchPois(
     url: string,
-    operation: string,
+    operation: 'searchPois' | 'getPoi' | 'commentSummaries',
     ctx: Context,
+    deadlineAtMs = Date.now() + OCM_DEADLINE_MS,
     timedOut?: (cause: McpError) => McpError,
   ): Promise<RawPoi[]> {
     const reqCtx: RequestContext = requestContextService.createRequestContext({
       operation,
       parentContext: { requestId: ctx.requestId, traceId: ctx.traceId, tenantId: ctx.tenantId },
     });
+    const deadlineMs = deadlineAtMs - Date.now();
+    ctx.signal.throwIfAborted();
+    if (deadlineMs <= 0) throw this.deadlineExceeded();
     try {
       return await withRetry(
         async ({ signal }) => {
@@ -526,6 +577,7 @@ export class OpenChargeMapService {
               signal,
             });
           } catch (error) {
+            if (!(error instanceof McpError)) throw error;
             throw this.translateFetchError(error, timedOut);
           }
           let data: unknown;
@@ -536,6 +588,7 @@ export class OpenChargeMapService {
             // caller cancelling mid-read rejects the read with a classified fetch failure, not a
             // parse failure — translated like one from the header phase, cancellation untouched.
             if (error instanceof McpError) throw this.translateFetchError(error, timedOut);
+            if (!(error instanceof SyntaxError)) throw error;
             throw this.malformedResponse(
               'Open Charge Map returned a body that is not valid JSON.',
               error,
@@ -557,25 +610,36 @@ export class OpenChargeMapService {
           operation,
           context: reqCtx,
           baseDelayMs: 1500,
-          deadlineMs: RETRY_DEADLINE_MS,
+          deadlineMs,
+          isTransient: (error) => error instanceof McpError && defaultIsTransient(error),
           signal: ctx.signal,
         },
       );
     } catch (error) {
-      if (error instanceof McpError && error.data?.reason === 'retry_deadline_exceeded') {
-        throw serviceUnavailable(
-          'Open Charge Map did not answer before the request deadline.',
-          { reason: 'upstream_unavailable', retryable: true },
-          { cause: error },
-        );
+      if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
+      const reason = error.data?.reason;
+      if (reason === 'retry_deadline_exceeded') throw this.deadlineExceeded(error);
+      // A failed optional batch leaves every ID unmatched, never a confirmed zero.
+      if (
+        operation === 'commentSummaries' &&
+        (reason === 'upstream_unavailable' || reason === 'auth_failed')
+      ) {
+        return [];
       }
       throw error;
     }
   }
 
+  private deadlineExceeded(cause?: McpError): McpError {
+    return serviceUnavailable(
+      'Open Charge Map did not answer before the request deadline.',
+      { reason: 'upstream_unavailable', retryable: true },
+      { cause },
+    );
+  }
+
   /**
-   * One envelope for every unreadable response body — invalid JSON, a non-array payload, or an
-   * array carrying an unreadable entry. All three are the same client-facing failure as a non-2xx
+   * One envelope for unreadable bodies and inconsistent station IDs. These are the same failure as a non-2xx
    * (OCM did not return usable data), so they carry the declared `upstream_unavailable` reason and
    * stay retryable rather than surfacing as a raw parser exception. The calling tool's `errors[]`
    * entry supplies the recovery hint at the handler boundary.
@@ -603,21 +667,21 @@ export class OpenChargeMapService {
    *   retryable, with a recovery hint of its own: the same request gets the same answer.
    * - A caller cancellation passes through untouched.
    */
-  private translateFetchError(error: unknown, timedOut?: (cause: McpError) => McpError): Error {
-    if (timedOut && error instanceof McpError && error.data?.errorSource === 'FetchTimeout') {
+  private translateFetchError(error: McpError, timedOut?: (cause: McpError) => McpError): Error {
+    if (timedOut && error.data?.errorSource === 'FetchTimeout') {
       return timedOut(error);
     }
-    const code = (error as { code?: number }).code;
+    const code = error.code;
     if (code === JsonRpcErrorCode.Unauthorized || code === JsonRpcErrorCode.Forbidden) {
       return unauthorized('Open Charge Map rejected the API key (HTTP 401/403).', {
         reason: 'auth_failed',
         retryable: false,
       });
     }
-    if (!(error instanceof McpError) || defaultIsTransient(error)) {
-      const retryAfter = error instanceof McpError ? error.data?.retryAfter : undefined;
+    if (defaultIsTransient(error)) {
+      const retryAfter = error.data?.retryAfter;
       return serviceUnavailable(
-        error instanceof Error ? error.message : 'Open Charge Map request failed.',
+        error.message,
         {
           reason: 'upstream_unavailable',
           retryable: true,
@@ -649,6 +713,7 @@ export class OpenChargeMapService {
     const status = poi.StatusType ?? undefined;
     const ref = getReferenceDataService();
     const distUnit = distanceUnitLabel(addr.DistanceUnit);
+    const usageCost = poi.UsageCost?.trim();
 
     const station: NormalizedStation = {
       id: poi.ID ?? 0,
@@ -664,7 +729,9 @@ export class OpenChargeMapService {
         ...(addr.Postcode ? { postcode: addr.Postcode } : {}),
         ...(addr.Country?.Title ? { country: addr.Country.Title } : {}),
         ...(addr.Country?.ISOCode ? { countryCode: addr.Country.ISOCode } : {}),
-        ...(addr.AccessComments ? { accessComments: addr.AccessComments } : {}),
+        ...(addr.AccessComments
+          ? { accessComments: maskPrivateContacts(poi, addr.AccessComments) }
+          : {}),
       },
       connections: (poi.Connections ?? []).map((c) => this.normalizeConnection(c)),
       ...(typeof addr.Distance === 'number' ? { distance: hundredths(addr.Distance) } : {}),
@@ -678,7 +745,7 @@ export class OpenChargeMapService {
         : typeof poi.UsageTypeID === 'number'
           ? { usageTypeId: poi.UsageTypeID }
           : {}),
-      ...(poi.UsageCost?.trim() ? { usageCost: poi.UsageCost.trim() } : {}),
+      ...(usageCost ? { usageCost: maskPrivateContacts(poi, usageCost) } : {}),
       ...(typeof usage?.IsPayAtLocation === 'boolean'
         ? { isPayAtLocation: usage.IsPayAtLocation }
         : {}),
@@ -727,9 +794,10 @@ export class OpenChargeMapService {
 
   private normalizeStationDetail(poi: RawPoi, includeComments: boolean): NormalizedStationDetail {
     const base = this.normalizeStation(poi);
+    const generalComments = poi.GeneralComments?.trim();
     const detail: NormalizedStationDetail = {
       ...base,
-      ...(poi.GeneralComments?.trim() ? { generalComments: poi.GeneralComments.trim() } : {}),
+      ...(generalComments ? { generalComments: maskPrivateContacts(poi, generalComments) } : {}),
       ...this.normalizeContacts(poi),
       ...(poi.DateCreated?.trim() ? { dateCreated: poi.DateCreated.trim() } : {}),
       ...(poi.DataProvider?.WebsiteURL ? { dataProviderUrl: poi.DataProvider.WebsiteURL } : {}),

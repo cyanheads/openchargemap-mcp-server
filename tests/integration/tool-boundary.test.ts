@@ -4,7 +4,7 @@
  * @module tests/integration/tool-boundary.test
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { type AnyToolDefinition, z } from '@cyanheads/mcp-ts-core';
 import type { ErrorContract } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -39,7 +39,7 @@ const { initOpenChargeMapService } = await import(
 const { initReferenceDataService } = await import(
   '@/services/reference-data/reference-data-service.js'
 );
-const { FULL_POI, FULL_POI_DETAIL, jsonResponse } = await import('../fixtures/ocm.js');
+const { contentText, FULL_POI, FULL_POI_DETAIL, jsonResponse } = await import('../fixtures/ocm.js');
 
 const serverConfig = {
   apiKey: 'test-key',
@@ -65,6 +65,97 @@ afterEach(() => vi.unstubAllEnvs());
 
 const toolContext = <const TErrors extends readonly ErrorContract[] | undefined>(errors: TErrors) =>
   createMockContext({ tenantId: 'integration', errors });
+
+describe('station identifiers', () => {
+  // Aliases and malformed requests reach the wire before the canonical input schema applies.
+  const runWireInput = runToolContract<AnyToolDefinition>;
+
+  it('advertises only id and keeps detail and comment page options independent', async () => {
+    expect(Object.keys(z.toJSONSchema(getStation.input).properties!)).toEqual([
+      'id',
+      'includeComments',
+    ]);
+    expect(Object.keys(z.toJSONSchema(getStationComments.input).properties!)).toEqual([
+      'id',
+      'maxresults',
+      'offset',
+    ]);
+    const detail = await runToolContract(getStation, { id: 145452, includeComments: true });
+    expect(detail.structuredContent).toMatchObject({
+      station: { id: 145452, comments: [expect.anything(), expect.anything()] },
+    });
+    expect(contentText(detail)).toContain('Connector 1 would not start a session.');
+    const page = await runToolContract(getStationComments, {
+      id: 145452,
+      offset: 1,
+      maxresults: 1,
+    });
+    expect(page.structuredContent).toMatchObject({
+      stationId: 145452,
+      totalComments: 2,
+      comments: [expect.anything()],
+    });
+    expect(contentText(page)).toContain('Worked fine, two stalls open.');
+    expect(contentText(page)).not.toContain('Connector 1 would not start a session.');
+  });
+
+  it.each(['stationid', 'ocmid'])(
+    'accepts %s on both tools without losing options',
+    async (key) => {
+      for (const [definition, options] of [
+        [getStation, { includeComments: true }],
+        [getStationComments, { offset: 1, maxresults: 1 }],
+      ] as const) {
+        const aliased = await runWireInput(definition, { [key]: 145452, ...options });
+        const canonical = await runToolContract(definition, { id: 145452, ...options });
+        expect(aliased.isError).not.toBe(true);
+        expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+        expect(aliased.content).toEqual(canonical.content);
+      }
+    },
+  );
+
+  it('names conflicting keys and the canonical id before fetching, even for equal values', async () => {
+    for (const [args, collision] of [
+      [{ id: 145452, stationid: 145452 }, 'stationid is an alias of id'],
+      [{ ocmid: 145452, id: 1 }, 'ocmid is an alias of id'],
+      [{ stationid: 145452, ocmid: 145452 }, 'stationid and ocmid are aliases of id'],
+    ] as const) {
+      for (const definition of [getStation, getStationComments]) {
+        const result = await runWireInput(definition, args);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: -32602,
+            data: {
+              reason: 'invalid_arguments',
+              recovery: { hint: expect.stringContaining(collision) },
+            },
+          },
+        });
+        expect(contentText(result)).toContain(collision);
+      }
+    }
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+
+  it('still requires a positive integer and rejects unrelated keys', async () => {
+    for (const args of [
+      { stationid: 0 },
+      { ocmid: -1 },
+      { stationid: 1.5 },
+      { ocmid: 145452, extra: 1 },
+    ]) {
+      for (const definition of [getStation, getStationComments]) {
+        const result = await runWireInput(definition, args);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: -32602, data: { reason: 'invalid_arguments' } },
+        });
+        expect(contentText(result)).toContain('invalid_arguments');
+      }
+    }
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+});
 
 describe('tool integration at the OCM boundary', () => {
   it('validates the clamp switch at startup without boolean truthiness coercion', () => {
@@ -143,9 +234,10 @@ describe('tool integration at the OCM boundary', () => {
       'usagetypeid',
       'statustypeid',
       'operatorid',
+      'dataproviderid',
       'levelid',
     ]) {
-      const minimum = ['operatorid', 'levelid'].includes(field) ? 1 : 0;
+      const minimum = ['operatorid', 'dataproviderid', 'levelid'].includes(field) ? 1 : 0;
       expect(search.properties?.[field]).toMatchObject({
         anyOf: [
           { type: 'integer', minimum },
@@ -238,12 +330,13 @@ describe('tool integration at the OCM boundary', () => {
     }
   });
 
-  it('rejects negative, fractional and empty ID filters while retaining positive-only operator and level minima', async () => {
+  it('rejects negative, fractional and empty ID filters while retaining positive-only operator, provider and level minima', async () => {
     for (const field of [
       'connectiontypeid',
       'usagetypeid',
       'statustypeid',
       'operatorid',
+      'dataproviderid',
       'levelid',
     ]) {
       for (const value of [
@@ -252,7 +345,7 @@ describe('tool integration at the OCM boundary', () => {
         [],
         [-1],
         [1.5],
-        ...(['operatorid', 'levelid'].includes(field) ? [0, [0]] : []),
+        ...(['operatorid', 'dataproviderid', 'levelid'].includes(field) ? [0, [0]] : []),
       ]) {
         const result = await runToolContract(findStations, {
           latitude: 47,

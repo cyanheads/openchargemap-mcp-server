@@ -16,6 +16,7 @@ export const getStation = tool('openchargemap_get_station', {
   description:
     'Get the full record for one Open Charge Map station by its numeric OCM ID. Returns every connection (type, level, power, current, quantity, per-connection status), the operator and network, usage and access restrictions (pay-at-location, membership, access key), the number of charge points, general comments, usage cost, the site and operator contact details on record (site phone and web page, operator website, phone, and fault-report email; never returned for a private residence), the data provider with its license terms, media, the date the listing was created, and verification recency. Set includeComments to also return community check-ins inline.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { stationid: 'id', ocmid: 'id' },
 
   input: z.object({
     id: z.number().int().positive().describe('Numeric OCM station ID (e.g. 145452).'),
@@ -54,7 +55,7 @@ export const getStation = tool('openchargemap_get_station', {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       retryable: true,
-      when: 'OCM returned a non-2xx response or timed out.',
+      when: 'OCM returned a non-2xx response, timed out, or returned unusable data such as a different station.',
       recovery: 'Retry after a short delay. If it persists, OCM may be rate-limiting or down.',
       thrownBy: 'service',
     },

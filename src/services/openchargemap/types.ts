@@ -324,6 +324,7 @@ export type SearchLocation =
 export interface SearchPoiParams {
   connectiontypeid?: number | number[];
   countrycode?: string;
+  dataproviderid?: number | number[];
   levelid?: number | number[];
   location: SearchLocation;
   minchargepoints?: number;

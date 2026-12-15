@@ -12,14 +12,15 @@ import { ATTRIBUTION } from '@/services/openchargemap/attribution.js';
 import {
   getOpenChargeMapService,
   MAX_SEARCH_WINDOW,
+  OCM_DEADLINE_MS,
 } from '@/services/openchargemap/openchargemap-service.js';
 import type { SearchArea, SearchLocation } from '@/services/openchargemap/types.js';
 import { getReferenceDataService } from '@/services/reference-data/reference-data-service.js';
 import { applyPageLimit, pageLimitSchema } from './_page-limit.js';
-import { renderStationPage, StationSchema } from './_station-schema.js';
+import { renderStationPage, SearchStationSchema } from './_station-schema.js';
 
 /**
- * Connector/operator/usage/level/status filter: an integer ID or an array (OR-matched), with the category's minimum.
+ * ID filter: an integer or an array (OR-matched), with the category's minimum.
  * The array must be non-empty — an empty one carries no filter and would widen the search instead
  * of narrowing it, so omitting the field is the only way to express "no filter".
  */
@@ -120,6 +121,11 @@ const FindStationsInput = z.object({
     .describe(
       'Operator/network ID, or array of IDs (OR-matched). Resolve a network name with openchargemap_lookup_reference (category "operators") — e.g. "Tesla", "ChargePoint".',
     ),
+  dataproviderid: idFilter(10)
+    .optional()
+    .describe(
+      'Data source ID or 1–10 IDs (OR-matched). Use dataProviderId from station rows. Independent of the charging network (operatorid).',
+    ),
   usagetypeid: idFilter(10, 0)
     .optional()
     .describe(
@@ -144,6 +150,12 @@ const FindStationsInput = z.object({
       'Minimum number of charge points (stalls) at the station. Filters out single-point locations when you need a station likely to have an open stall.',
     ),
 
+  includeCommentSummary: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Fetch comment counts and the latest dated comment’s timestamp and check-in status in one additional request for this page. Counts include comments without charge attempts. Unknown counts are null.',
+    ),
   maxresults: pageLimitSchema(200)
     .default(25)
     .describe(
@@ -163,14 +175,14 @@ const FindStationsInput = z.object({
 export const findStations = tool('openchargemap_find_stations', {
   title: 'openchargemap-mcp-server: find stations',
   description:
-    'Find EV charging stations from the global Open Charge Map registry near a point, within a bounding box, or along a route. Provide one location: a center (latitude + longitude + distance), a boundingbox, or a route (its points in travel order, with distance as the corridor half-width); optionally scope to a country with countrycode. This tool is coordinate-native and does not geocode place names — resolve a place like "Ballard, Seattle" to coordinates with openstreetmap_search_places first, then pass them here. Filter by connector type, minimum power (kW), operator/network, usage type (public, membership required, pay at location, private; price is not a usage type), charge level, operational status, and minimum charge points. Filter IDs are integers — resolve a connector or network name to its IDs with openchargemap_lookup_reference and pass every returned ID (e.g. "CCS" -> [32, 33]; Open Charge Map distinguishes CCS Type 1 (32, common in North America) and Type 2 (33, common in Europe); 33 alone can miss Type 1 stations). Each result includes title, address, distance from the search point (along a route: routeDistance along it and offRouteDistance off it), connections (type, power, count), operator, access rules, usage type ID, usage cost when on record, registry operational status, the last-verified date, and the data provider with its ID; the text output lists the license terms of each provider once per page, after the stations. Results come back one page at a time: when a page reports truncated, repeat the same search with the reported nextOffset to read the next one.',
+    'Find EV charging stations from the global Open Charge Map registry near a point, within a bounding box, or along a route. Provide one location: a center (latitude + longitude + distance), a boundingbox, or a route (its points in travel order, with distance as the corridor half-width); optionally scope to a country with countrycode. This tool is coordinate-native and does not geocode place names — resolve a place like "Ballard, Seattle" to coordinates with openstreetmap_search_places first, then pass them here. Filter by connector type, minimum power (kW), operator/network, data provider (dataproviderid), usage type (public, membership required, pay at location, private; price is not a usage type), charge level, operational status, and minimum charge points. Filter IDs are integers — resolve a connector or network name to its IDs with openchargemap_lookup_reference and pass every returned ID (e.g. "CCS" -> [32, 33]; Open Charge Map distinguishes CCS Type 1 (32, common in North America) and Type 2 (33, common in Europe); 33 alone can miss Type 1 stations). Each result includes title, address, distance from the search point (along a route: routeDistance along it and offRouteDistance off it), connections (type, power, count), operator, access rules, usage type ID, usage cost when on record, registry operational status, the last-verified date, and the data provider with its ID; the text output lists the license terms of each provider once per page, after the stations. Set includeCommentSummary to see comment counts and the latest dated comment’s check-in status. Results come back one page at a time: when a page reports truncated, repeat the same search with the reported nextOffset to read the next one.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: FindStationsInput,
 
   output: z.object({
     stations: z
-      .array(StationSchema)
+      .array(SearchStationSchema)
       .describe(
         'Matching stations, nearest the search point first — the center of a radius search or of a bounding box — or in route order along a route.',
       ),
@@ -207,7 +219,9 @@ export const findStations = tool('openchargemap_find_stations', {
     notice: z
       .string()
       .optional()
-      .describe('How to reach the stations this page left out, or why it came back empty.'),
+      .describe(
+        'Paging guidance, adjusted inputs, empty results or unavailable comment summaries.',
+      ),
   },
 
   // `totalCount` counts what this search retrieved, which is the whole match set only when the
@@ -250,6 +264,7 @@ export const findStations = tool('openchargemap_find_stations', {
   ],
 
   async handler(input, ctx) {
+    const deadlineAtMs = Date.now() + OCM_DEADLINE_MS;
     const limit = applyPageLimit(input.maxresults, 200, 'find_stations', 'maxresults', ctx);
     input = { ...input, maxresults: limit.value };
     const notices: string[] = limit.notice ? [limit.notice] : [];
@@ -294,35 +309,44 @@ export const findStations = tool('openchargemap_find_stations', {
       );
     }
 
-    const { area, fetched, matches, moreUpstream, reach } =
-      await getOpenChargeMapService().searchPois(
-        {
-          location,
-          ...(input.countrycode && !unknownCountry ? { countrycode: input.countrycode } : {}),
-          ...(input.connectiontypeid !== undefined
-            ? { connectiontypeid: input.connectiontypeid }
-            : {}),
-          ...(input.minpowerkw !== undefined ? { minpowerkw: input.minpowerkw } : {}),
-          ...(input.operatorid !== undefined ? { operatorid: input.operatorid } : {}),
-          ...(input.usagetypeid !== undefined ? { usagetypeid: input.usagetypeid } : {}),
-          ...(input.levelid !== undefined ? { levelid: input.levelid } : {}),
-          ...(input.statustypeid !== undefined ? { statustypeid: input.statustypeid } : {}),
-          ...(input.minchargepoints !== undefined
-            ? { minchargepoints: input.minchargepoints }
-            : {}),
-        },
-        ctx,
-      );
+    const service = getOpenChargeMapService();
+    const { area, fetched, matches, moreUpstream, reach } = await service.searchPois(
+      {
+        location,
+        ...(input.countrycode && !unknownCountry ? { countrycode: input.countrycode } : {}),
+        ...(input.connectiontypeid !== undefined
+          ? { connectiontypeid: input.connectiontypeid }
+          : {}),
+        ...(input.minpowerkw !== undefined ? { minpowerkw: input.minpowerkw } : {}),
+        ...(input.operatorid !== undefined ? { operatorid: input.operatorid } : {}),
+        ...(input.dataproviderid !== undefined ? { dataproviderid: input.dataproviderid } : {}),
+        ...(input.usagetypeid !== undefined ? { usagetypeid: input.usagetypeid } : {}),
+        ...(input.levelid !== undefined ? { levelid: input.levelid } : {}),
+        ...(input.statustypeid !== undefined ? { statustypeid: input.statustypeid } : {}),
+        ...(input.minchargepoints !== undefined ? { minchargepoints: input.minchargepoints } : {}),
+      },
+      ctx,
+      deadlineAtMs,
+    );
     ctx.log.info('OCM search complete', {
       fetched,
       matches: matches.length,
       mode: location.mode,
     });
 
-    const stations = matches.slice(input.offset, input.offset + input.maxresults);
+    const page = matches.slice(input.offset, input.offset + input.maxresults);
+    const stations = input.includeCommentSummary
+      ? await service.withCommentSummaries(page, ctx, deadlineAtMs)
+      : page;
+    if (stations.some((s) => 'commentCount' in s && s.commentCount === null)) {
+      notices.push(
+        'Some comment counts are unknown. A null count means the summary was unavailable. Retry later or check individual stations with openchargemap_get_station_comments.',
+      );
+    }
     /** One past the last station on this page — both the next offset and the more-left test. */
     const pageEnd = input.offset + stations.length;
     const moreRetrieved = matches.length > pageEnd;
+    const searchSummary = buildSearchSummary(input, area, unknownCountry);
 
     ctx.enrich.total(matches.length);
     if (moreRetrieved || moreUpstream) {
@@ -348,7 +372,7 @@ export const findStations = tool('openchargemap_find_stations', {
     } else {
       if (matches.length === 0)
         notices.push(
-          `No charging stations matched ${buildSearchSummary(input, area, unknownCountry)} Widen the distance/bounding box, relax filters (drop minpowerkw, minchargepoints, or connectiontypeid), or remove countrycode. Verify the coordinates are on land in a covered region.`,
+          `No charging stations matched ${searchSummary} Widen the distance/bounding box, relax filters (drop minpowerkw, minchargepoints, or connectiontypeid), or remove countrycode. Verify the coordinates are on land in a covered region.`,
         );
       else if (stations.length === 0)
         notices.push(
@@ -359,7 +383,7 @@ export const findStations = tool('openchargemap_find_stations', {
 
     return {
       stations,
-      searchSummary: buildSearchSummary(input, area, unknownCountry),
+      searchSummary,
       attribution: ATTRIBUTION,
     };
   },
@@ -507,11 +531,23 @@ function remainderGuidance(area: SearchArea, reach: number | undefined): string 
   }
 }
 
+/** Numeric filters in the order shown in the search summary. */
+const SUMMARY_FILTERS = [
+  'connectiontypeid',
+  'minpowerkw',
+  'operatorid',
+  'dataproviderid',
+  'usagetypeid',
+  'levelid',
+  'statustypeid',
+  'minchargepoints',
+] as const;
+
 /** Compose a human-readable echo of the resolved search and active filters. */
 function buildSearchSummary(
   input: z.infer<typeof FindStationsInput>,
   area: SearchArea,
-  unknownCountry = false,
+  unknownCountry: boolean,
 ): string {
   const bits: string[] = [];
   switch (area.mode) {
@@ -543,17 +579,10 @@ function buildSearchSummary(
         ? `countrycode=${input.countrycode.toUpperCase()} (unrecognized, not applied)`
         : `country=${input.countrycode.toUpperCase()}`,
     );
-  if (input.connectiontypeid !== undefined)
-    bits.push(`connectiontypeid=${[input.connectiontypeid].flat().join(',')}`);
-  if (input.minpowerkw !== undefined) bits.push(`minpowerkw=${input.minpowerkw}`);
-  if (input.operatorid !== undefined)
-    bits.push(`operatorid=${[input.operatorid].flat().join(',')}`);
-  if (input.usagetypeid !== undefined)
-    bits.push(`usagetypeid=${[input.usagetypeid].flat().join(',')}`);
-  if (input.levelid !== undefined) bits.push(`levelid=${[input.levelid].flat().join(',')}`);
-  if (input.statustypeid !== undefined)
-    bits.push(`statustypeid=${[input.statustypeid].flat().join(',')}`);
-  if (input.minchargepoints !== undefined) bits.push(`minchargepoints=${input.minchargepoints}`);
+  for (const key of SUMMARY_FILTERS) {
+    const value = input[key];
+    if (value !== undefined) bits.push(`${key}=${value}`);
+  }
   if (input.offset > 0) bits.push(`offset=${input.offset}`);
   bits.push(`maxresults=${input.maxresults}`);
   return `${bits.join('; ')}.`;

@@ -28,7 +28,9 @@ export const AddressSchema = z
     accessComments: z
       .string()
       .optional()
-      .describe('Free-text access notes (e.g. "24 hours daily").'),
+      .describe(
+        'Free-text access notes. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
+      ),
   })
   .describe('Structured station address and coordinates.');
 
@@ -178,7 +180,7 @@ export const StationSchema = z
       .string()
       .optional()
       .describe(
-        'Free-text cost description as recorded (e.g. "£0.30/kWh"). Often absent — absence means unknown, not free.',
+        'Free-text cost (e.g. "£0.30/kWh"). Absence means unknown, not free. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
       ),
     isPayAtLocation: z
       .boolean()
@@ -240,13 +242,42 @@ export const StationSchema = z
       .number()
       .optional()
       .describe(
-        'OCM data provider ID. Provider titles are not unique — two providers can share one with different license terms — so the ID is what identifies the provider.',
+        'OCM data provider ID for the openchargemap_find_stations dataproviderid filter. Providers can share a title while using different license terms.',
       ),
   })
   .describe('A charging station record.');
 
 /** Station type inferred from {@link StationSchema} — the shape `format()` receives post-parse. */
 export type Station = z.infer<typeof StationSchema>;
+
+/** Optional per-page summaries belong only on search rows. */
+export const SearchStationSchema = StationSchema.extend({
+  commentCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullable()
+    .optional()
+    .describe(
+      'With includeCommentSummary, count of all community comments, including metadata-only records. Zero means none on record. Null means unknown.',
+    ),
+  latestCommentDate: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      'With includeCommentSummary, the newest valid comment timestamp, or null if unavailable.',
+    ),
+  latestCheckinStatus: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      'With includeCommentSummary, the check-in outcome on that same comment. Null if unavailable, even if an older comment has an outcome.',
+    ),
+}).describe('A matching station with optional community comment summary.');
+
+type SearchStation = z.infer<typeof SearchStationSchema>;
 
 /**
  * The full station record: the shared station shape plus the fields only the single-station lookup
@@ -257,7 +288,9 @@ export const DetailStationSchema = StationSchema.extend({
   generalComments: z
     .string()
     .optional()
-    .describe('Operator/free-text notes about the station. Absent when none on record.'),
+    .describe(
+      'Free-text operator notes about the station. Absent when none on record. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
+    ),
   contactPhone: z
     .string()
     .optional()
@@ -377,7 +410,7 @@ function renderProviderLicense(s: Station): string {
  * them inline.
  */
 export function renderStationBlock(
-  s: Station,
+  s: SearchStation,
   providerTerms: 'inline' | 'page' = 'inline',
 ): string {
   const lines: string[] = [];
@@ -437,6 +470,11 @@ export function renderStationBlock(
   }
 
   lines.push(renderStatusLine(s));
+  if (s.commentCount !== undefined) {
+    lines.push(
+      `Comments: ${s.commentCount ?? 'unknown'} · Latest: ${escapeMarkdownInline(s.latestCommentDate ?? 'unknown')} · Check-in: ${escapeMarkdownInline(s.latestCheckinStatus ?? 'unknown')}`,
+    );
+  }
 
   return lines.join('\n');
 }
@@ -448,7 +486,7 @@ export function renderStationBlock(
  * provider ID, or whose terms differ from the entry already listed under its ID, keeps its terms
  * inline — no station's license is left out of the text.
  */
-export function renderStationPage(stations: readonly Station[]): string[] {
+export function renderStationPage(stations: readonly SearchStation[]): string[] {
   const listed = new Map<number, Station>();
   const blocks: string[] = [];
   for (const s of stations) {

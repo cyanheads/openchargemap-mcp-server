@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  DetailStationSchema,
   renderComment,
   renderStationBlock,
   renderStationPage,
@@ -177,6 +178,23 @@ describe('renderStationBlock', () => {
 });
 
 describe('renderStationPage', () => {
+  it('keeps summary fields off detail and renders nulls and literal status titles on search rows', () => {
+    const summary = {
+      ...BASE,
+      commentCount: 3,
+      latestCommentDate: '2026-01-01T00:00:00Z',
+      latestCheckinStatus: '*failed*',
+    };
+    expect(DetailStationSchema.parse(summary)).toEqual(BASE);
+    const [known, unknown, plain] = renderStationPage([
+      summary,
+      { ...BASE, commentCount: null, latestCommentDate: null, latestCheckinStatus: null },
+      BASE,
+    ]);
+    expect(known).toContain('Comments: 3 · Latest: 2026-01-01T00:00:00Z · Check-in: \\*failed\\*');
+    expect(unknown).toContain('Comments: unknown · Latest: unknown · Check-in: unknown');
+    expect(plain).not.toContain('Comments:');
+  });
   const AFDC =
     'This data is provided by the National Renewable Energy Laboratory ("NREL"), which is operated by the Alliance for Sustainable Energy, LLC ("Alliance"), for the U.S. Department of Energy ("DOE"), and may be used for any purpose whatsoever.';
 

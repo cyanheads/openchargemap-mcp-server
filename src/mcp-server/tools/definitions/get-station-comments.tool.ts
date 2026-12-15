@@ -19,6 +19,7 @@ export const getStationComments = tool('openchargemap_get_station_comments', {
   description:
     'Read community check-ins and comments for one Open Charge Map station — the real-world reliability signal beyond the operator-reported registry status. Returns user comments and fault reports with ratings, dates, and the outcome the driver recorded ("Charged Successfully", "Failed to Charge (Equipment Not Operational)", …), alongside the station\'s current registry status and last-verified date, surfacing mismatches like "listed operational, but the last few check-ins report a fault." A busy station\'s check-ins come back one page at a time: when a page reports truncated, repeat the call with the reported nextOffset to read the next one.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { stationid: 'id', ocmid: 'id' },
 
   input: z.object({
     id: z.number().int().positive().describe('Numeric OCM station ID.'),
@@ -122,7 +123,7 @@ export const getStationComments = tool('openchargemap_get_station_comments', {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       retryable: true,
-      when: 'OCM returned a non-2xx response or timed out.',
+      when: 'OCM returned a non-2xx response, timed out, or returned unusable data such as a different station.',
       recovery: 'Retry after a short delay. If it persists, OCM may be rate-limiting or down.',
       thrownBy: 'service',
     },

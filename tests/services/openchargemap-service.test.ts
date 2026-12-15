@@ -705,6 +705,17 @@ describe('OpenChargeMapService retry classification at the fetch seam', () => {
 
     afterEach(() => vi.unstubAllGlobals());
 
+    it('stops a redirect loop as a validation failure without retrying the chain', async () => {
+      await routeFetch(() => new Response(null, { status: 302, headers: { Location: '/loop' } }));
+      const { error, attempts } = await settleWith();
+
+      expect(attempts).toBe(1);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'too_many_redirects' },
+      });
+    });
+
     it('waits out the Retry-After a transient failure names and hands it to the caller', async () => {
       await routeFetch(
         () => new Response('busy', { status: 503, headers: { 'Retry-After': '5' } }),

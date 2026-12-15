@@ -90,6 +90,17 @@ async function thrownBy(run: () => unknown): Promise<Error> {
 }
 
 describe('openchargemap_find_stations', () => {
+  it('propagates programming errors during the summary request', async () => {
+    const bug = new TypeError('bad implementation');
+    fetchWithTimeout.mockResolvedValueOnce(jsonResponse([FULL_POI])).mockRejectedValueOnce(bug);
+    const input = findStations.input.parse({
+      latitude: 47,
+      longitude: -122,
+      includeCommentSummary: true,
+    });
+    await expect(findStations.handler(input, ctx())).rejects.toBe(bug);
+  });
+
   it('finds stations near a point and returns normalized fields (headline goal)', async () => {
     fetchWithTimeout.mockResolvedValue(jsonResponse([FULL_POI]));
     const input = findStations.input.parse({
@@ -204,6 +215,7 @@ describe('openchargemap_find_stations', () => {
   it.each([
     ['connectiontypeid', -1],
     ['operatorid', -1],
+    ['dataproviderid', Array.from({ length: 11 }, (_, index) => index + 1)],
     ['usagetypeid', 1.5],
     ['statustypeid', Array.from({ length: 11 }, (_, index) => index + 1)],
   ])('rejects invalid %s filters', (field, value) => {
@@ -213,8 +225,15 @@ describe('openchargemap_find_stations', () => {
   });
 
   // https://github.com/cyanheads/openchargemap-mcp-server/issues/14
-  // Every ID filter is built by the same idFilter() factory, so all five are covered.
-  it.each(['connectiontypeid', 'operatorid', 'usagetypeid', 'levelid', 'statustypeid'])(
+  const idFilters = [
+    'connectiontypeid',
+    'operatorid',
+    'dataproviderid',
+    'usagetypeid',
+    'levelid',
+    'statustypeid',
+  ];
+  it.each(idFilters)(
     'rejects an empty %s array instead of silently disabling the filter',
     (field) => {
       expect(() =>
@@ -223,30 +242,32 @@ describe('openchargemap_find_stations', () => {
     },
   );
 
-  it.each(['connectiontypeid', 'operatorid', 'usagetypeid', 'levelid', 'statustypeid'])(
-    'still accepts a single-element %s array and a bare scalar',
-    (field) => {
-      expect(
-        findStations.input.safeParse({ latitude: 47, longitude: -122, [field]: [1] }).success,
-      ).toBe(true);
-      expect(
-        findStations.input.safeParse({ latitude: 47, longitude: -122, [field]: 1 }).success,
-      ).toBe(true);
-    },
-  );
+  it.each(idFilters)('still accepts a single-element %s array and a bare scalar', (field) => {
+    expect(
+      findStations.input.safeParse({ latitude: 47, longitude: -122, [field]: [1] }).success,
+    ).toBe(true);
+    expect(
+      findStations.input.safeParse({ latitude: 47, longitude: -122, [field]: 1 }).success,
+    ).toBe(true);
+  });
 
   it('still treats an omitted ID filter as no filter at all', async () => {
     fetchWithTimeout.mockResolvedValue(jsonResponse([FULL_POI]));
     await findStations.handler(findStations.input.parse({ latitude: 47, longitude: -122 }), ctx());
     const url = String(fetchWithTimeout.mock.calls[0]![0]);
-    for (const field of [
-      'connectiontypeid',
-      'operatorid',
-      'usagetypeid',
-      'levelid',
-      'statustypeid',
-    ])
-      expect(url).not.toContain(field);
+    for (const field of idFilters) expect(url).not.toContain(field);
+  });
+
+  it('echoes the full ten-provider filter on both surfaces', async () => {
+    fetchWithTimeout.mockResolvedValue(jsonResponse([FULL_POI]));
+    const result = await runToolContract(findStations, {
+      latitude: 47,
+      longitude: -122,
+      dataproviderid: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    });
+    const echo = 'dataproviderid=1,2,3,4,5,6,7,8,9,10';
+    expect(result.structuredContent).toHaveProperty('searchSummary', expect.stringContaining(echo));
+    expect(JSON.stringify(result.content)).toContain(echo);
   });
 
   it('joins array filters as comma-separated OR lists', async () => {
