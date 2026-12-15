@@ -1,6 +1,6 @@
 # openchargemap-mcp-server - Directory Structure
 
-Generated on: 2026-11-19 15:36:36
+Generated on: 2026-12-15 00:14:56
 
 ```text
 openchargemap-mcp-server/
@@ -134,6 +134,7 @@ openchargemap-mcp-server/
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
 │   ├── prune-musl-packages.ts
+│   ├── refresh-reference.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -161,6 +162,8 @@ openchargemap-mcp-server/
 │   ├── services/
 │   │   ├── openchargemap/
 │   │   │   ├── attribution.ts
+│   │   │   ├── comment-summary.ts
+│   │   │   ├── mask-private-contacts.ts
 │   │   │   ├── openchargemap-service.ts
 │   │   │   ├── route-geometry.ts
 │   │   │   ├── search-geometry.ts
@@ -176,17 +179,22 @@ openchargemap-mcp-server/
 │   ├── fuzz/
 │   │   └── openchargemap-response.fuzz.test.ts
 │   ├── integration/
+│   │   ├── private-contacts.test.ts
 │   │   ├── tool-boundary.test.ts
 │   │   └── tool-contract.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   │   └── station.resource.test.ts
+│   ├── scripts/
+│   │   └── refresh-reference.test.ts
 │   ├── services/
 │   │   ├── attribution.test.ts
+│   │   ├── mask-private-contacts.test.ts
 │   │   ├── openchargemap-service.test.ts
 │   │   ├── reference-data-service.test.ts
 │   │   ├── route-geometry.test.ts
-│   │   └── search-geometry.test.ts
+│   │   ├── search-geometry.test.ts
+│   │   └── search-page.test.ts
 │   ├── smoke/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
@@ -218,6 +226,7 @@ openchargemap-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

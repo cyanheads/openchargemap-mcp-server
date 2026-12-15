@@ -4,7 +4,7 @@ description: Assess EV charging options with openchargemap_* tools. Use when rec
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -17,6 +17,7 @@ Place-name resolution composes with an external geocoder such as `openstreetmap_
 
 - `openchargemap_find_stations` returns the numeric station `id` used by `openchargemap_get_station` and `openchargemap_get_station_comments`. A station's `uuid` cannot be used to fetch it.
 - `openchargemap_lookup_reference` returns category-specific reference IDs. Follow its `filterParam` when present; country entries instead supply `isoCode`. A numeric country ID is not a country search code, and current-type entries have no direct search filter.
+- For a search restricted to a source, take `dataProviderId` from a station row and pass it as `dataproviderid`. A single charging network can have records from multiple providers. Provider names can also coincide, so compare IDs before grouping records by source.
 - Connector families can resolve to multiple entries. Select the variants appropriate to the user's equipment and region rather than treating the first match as universal. An unknown connector entry does not establish vehicle compatibility.
 
 ## Gates
@@ -33,7 +34,7 @@ Place-name resolution composes with an external geocoder such as `openstreetmap_
 
 Establish the user's location, connector and access requirements. Resolve the needed reference entries, then use `openchargemap_find_stations` for candidates. Inspect the most relevant candidates with `openchargemap_get_station` and compare the intended connections, access notes and cost before choosing.
 
-Use `openchargemap_get_station_comments` for dated reliability evidence on the shortlist. Explain material conflicts or missing evidence alongside the recommendation. If the nearest candidate is unsuitable, evaluate another returned candidate or continue the search; proximity alone does not settle suitability.
+When choosing which stations to investigate, request `includeCommentSummary` on the search. A null `commentCount` means the history is unknown. A dated comment can lack a check-in outcome, so read `openchargemap_get_station_comments` before drawing a conclusion from that gap. Use the same tool to check a reported failure against the intended connector and later reports. Explain material conflicts or missing evidence alongside the recommendation. If the nearest candidate is unsuitable, evaluate another or continue the search.
 
 ### Assess a known station
 
@@ -46,5 +47,7 @@ Pass the route's points in travel order (waypoints or a routing service's geomet
 ### Compare or enumerate an area
 
 Keep the search scope and filters fixed while following continuation offsets. Read the reported page cap and notices rather than assuming a requested page size was applied: oversized requests may be clamped. Records can shift between calls as OCM changes; deduplicate by numeric station ID when combining pages. If the candidate pool leaves upstream records unread, read the notice's reach clause, narrow the area, and preserve the coverage limitation in any count or comparison.
+
+Report provider shares only when the search covers the full scope and every counted station has a known provider. Filtering by provider first can recover records beyond a mixed search’s candidate pool, but a partial count still gives only a lower bound.
 
 Preserve returned attribution when presenting or exporting records. Station provider license terms vary: a search's text output lists them once per page, keyed by provider ID (titles are not unique), and each structured row carries its own. Inspect them before treating records as uniformly licensed.
