@@ -6,7 +6,7 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { stationErrors } from '@/mcp-server/station-errors.js';
 import { DetailStationSchema } from '@/mcp-server/tools/definitions/_station-schema.js';
 import { ATTRIBUTION, buildReliabilityNote } from '@/services/openchargemap/attribution.js';
 import { getOpenChargeMapService } from '@/services/openchargemap/openchargemap-service.js';
@@ -21,7 +21,11 @@ export const stationResource = resource('openchargemap://station/{id}', {
   // never sees anything staler than a second read would return.
   cacheHint: { ttlMs: 600_000 },
   params: z.object({
-    id: z.string().regex(/^\d+$/).describe('Numeric OCM station ID.'),
+    id: z
+      .string()
+      .regex(/^\d+$/, { abort: true })
+      .refine((id) => Number(id) <= 2147483647, 'Station ID must be at most 2147483647.')
+      .describe('Numeric OCM station ID.'),
   }),
 
   output: z.object({
@@ -39,15 +43,7 @@ export const stationResource = resource('openchargemap://station/{id}', {
       ),
   }),
 
-  errors: [
-    {
-      reason: 'not_found',
-      code: JsonRpcErrorCode.NotFound,
-      when: 'OCM returned an empty result for the given numeric ID (HTTP 200 with []) — no such station.',
-      recovery:
-        'Verify the numeric OCM ID. Find a valid station first with openchargemap_find_stations.',
-    },
-  ],
+  errors: stationErrors,
 
   async handler(params, ctx) {
     const id = Number(params.id);

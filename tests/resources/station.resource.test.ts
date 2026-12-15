@@ -50,6 +50,14 @@ const ctx = (uri: string) =>
   createMockContext({ tenantId: 'test', uri: new URL(uri), errors: stationResource.errors });
 
 describe('openchargemap://station/{id}', () => {
+  it.each(['2147483648', '0002147483648', '9'.repeat(400)])('rejects overflow %s', (id) => {
+    expect(stationResource.params?.safeParse({ id }).success).toBe(false);
+  });
+
+  it.each(['0', '000145452', '2147483647'])('keeps the digit string %s', (id) => {
+    expect(stationResource.params?.parse({ id })).toEqual({ id });
+  });
+
   it('returns the full station record (with comments) by numeric id', async () => {
     fetchWithTimeout.mockResolvedValue(jsonResponse([FULL_POI_DETAIL]));
     const result = await stationResource.handler(

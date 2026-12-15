@@ -147,9 +147,11 @@ export interface RawPoi {
   Connections?: RawConnection[] | null;
   DataProvider?: RawDataProvider | null;
   DataProviderID?: number | null;
+  DataProvidersReference?: string | null;
   DateCreated?: string | null;
   DateLastStatusUpdate?: string | null;
   DateLastVerified?: string | null;
+  DatePlanned?: string | null;
   GeneralComments?: string | null;
   ID?: number;
   IsRecentlyVerified?: boolean | null;
@@ -157,6 +159,7 @@ export interface RawPoi {
   NumberOfPoints?: number | null;
   OperatorID?: number | null;
   OperatorInfo?: RawOperatorInfo | null;
+  OperatorsReference?: string | null;
   StatusType?: RawStatusType | null;
   StatusTypeID?: number | null;
   SubmissionStatus?: RawSubmissionStatus | null;
@@ -224,11 +227,15 @@ export interface NormalizedComment {
 /** Normalized station — the shape `find_stations` returns and `get_station` extends. */
 export interface NormalizedStation {
   address: NormalizedAddress;
+  /** Only on search results filtered by minchargepoints. */
+  chargePointBasis?: 'reported' | 'estimated' | 'unknown';
   connections: NormalizedConnection[];
   dataProvider?: string;
   dataProviderId?: number;
   dataProviderLicense?: string;
+  dataProviderReference?: string;
   dateLastVerified?: string | null;
+  datePlanned?: string;
   distance?: number;
   distanceUnit?: 'KM' | 'Miles';
   id: number;
@@ -243,6 +250,7 @@ export interface NormalizedStation {
   offRouteDistance?: number;
   operator?: string;
   operatorId?: number;
+  operatorReference?: string;
   /**
    * Route searches only: along the route from its first point to the station's nearest point on
    * it, in `distanceUnit`.
@@ -303,6 +311,7 @@ export interface RoutePoint {
 
 /** Where a search looks — one member per location mode. */
 export type SearchLocation =
+  | { mode: 'country'; countrycode: string; afterId: number; limit: number }
   | {
       mode: 'radius';
       latitude: number;
@@ -330,6 +339,7 @@ export interface SearchPoiParams {
   minchargepoints?: number;
   minpowerkw?: number;
   operatorid?: number | number[];
+  sameConnection?: boolean;
   statustypeid?: number | number[];
   usagetypeid?: number | number[];
 }
@@ -340,6 +350,7 @@ export interface SearchPoiParams {
  * half-width and its length.
  */
 export type SearchArea =
+  | { mode: 'country'; afterId: number; nextAfterId?: number; droppedCoordinates: number }
   | {
       mode: 'radius';
       latitude: number;
@@ -378,19 +389,16 @@ export interface SearchPoiResult {
   area: SearchArea;
   /** Records Open Charge Map requested for this candidate page. */
   candidateCap: number;
+  /** A deeper request failed, but this page still has a stable prefix. Never cached. */
+  expansionFailed?: boolean;
   /** Pool records before local filtering, excluding the sentinel. */
   fetched: number;
-  /**
-   * Stations that survived local filtering — the whole retrieved set, nearest first (in route
-   * order along a route), with station `id` breaking ties.
-   */
+  /** Filtered stations in spatial order, travel order along a route or ascending ID for a country. */
   matches: NormalizedStation[];
   /** Whether an additional raw record proved an upstream remainder beyond the candidate pool. */
   moreUpstream: boolean;
-  /**
-   * Distance of the farthest pool record from the search point, before local filters, in the
-   * search's unit. Open Charge Map returns the nearest records first, so every station closer than
-   * this is in the pool. Absent when no pool record carries a distance, as in a route search.
-   */
+  /** Farthest known distance before equipment filtering, in the search's unit. */
   reach?: number;
+  /** Number of matches strictly before a split tie. Absent when the whole pool is stable. */
+  stableCount?: number;
 }

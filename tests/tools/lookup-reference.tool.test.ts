@@ -24,6 +24,46 @@ beforeEach(async () => {
 const ctx = () => createMockContext({ tenantId: 'test', errors: lookupReference.errors });
 
 describe('openchargemap_lookup_reference', () => {
+  it('pages only matches with complete numbers in a multiword query', async () => {
+    const page = await runToolContract(lookupReference, {
+      category: 'connectiontypes',
+      query: 'Type 2',
+      offset: 3,
+      limit: 2,
+    });
+    expect(page.structuredContent).toMatchObject({ totalCount: 4, matches: [{ id: 33 }] });
+    const text = JSON.stringify(page.content);
+    expect(text).toContain('CCS (Type 2)');
+    expect(text).not.toContain('J1772');
+    expect(text).toContain('4 total');
+  });
+
+  it.each([
+    { query: 'Operational', offset: 0, guidance: 'only the IDs' },
+    { query: undefined, offset: 0, guidance: 'only the IDs' },
+    { query: 'unknown-status-xyz', offset: 0, guidance: 'No statustypes entry' },
+    { query: 'Operational', offset: 10, guidance: 'past the end' },
+  ])('offers selected IDs on matches ($query, $offset)', async ({ query, offset, guidance }) => {
+    const result = await runToolContract(lookupReference, {
+      category: 'statustypes',
+      ...(query ? { query } : {}),
+      offset,
+      limit: 1,
+    });
+    const text = JSON.stringify(result.content);
+    expect(result.structuredContent).toMatchObject({ filterParam: 'statustypeid' });
+    expect(text).toContain('statustypeid');
+    expect(text).toContain(guidance);
+    expect(text).not.toContain('Use these ids');
+    if (guidance !== 'only the IDs') {
+      expect(text).not.toContain('only the IDs');
+      expect(result.structuredContent).toMatchObject({
+        matches: [],
+        notice: expect.stringContaining(guidance),
+      });
+    }
+  });
+
   it.each([
     ['Moeve', 3584, 'Moeve (ES)'],
     ['AgeVolt (SK)', 4043, 'AgeVolt (SK)'],
@@ -339,6 +379,10 @@ describe('openchargemap_lookup_reference', () => {
       notice: expect.stringContaining('No countries entry matched query "nited"'),
     });
     expect(JSON.stringify(result.content)).toContain('No countries entry matched query');
+    for (const surface of [result.structuredContent, result.content]) {
+      expect(JSON.stringify(surface)).toContain('Check spelling, try a shorter/more common term');
+      expect(JSON.stringify(surface)).not.toContain('pick the id');
+    }
     expect(JSON.stringify(result.content)).toContain('browse');
   });
 

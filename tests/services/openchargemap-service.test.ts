@@ -143,9 +143,14 @@ describe('OpenChargeMapService cache keys are storage-safe', () => {
 });
 
 describe('OpenChargeMapService boundary behavior', () => {
-  it('keeps one fixed pool across deep windows and excludes the sentinel from normalization', async () => {
+  it('reuses the shallow pool for early windows and excludes the sentinel from normalization', async () => {
     const pool = Array.from({ length: 500 }, (_, i) => ({ ...FULL_POI, ID: i + 1 }));
-    fetchWithTimeout.mockResolvedValue(jsonResponse([...pool, { ...FULL_POI, ID: 999 }]));
+    fetchWithTimeout.mockResolvedValue(
+      jsonResponse([
+        ...pool,
+        { ...FULL_POI, ID: 999, AddressInfo: { ...FULL_POI.AddressInfo, Distance: 1 } },
+      ]),
+    );
     const svc = new OpenChargeMapService(serverConfig);
     const { ctx, setSpy } = spiedCtx();
     // The service returns the whole pool; every caller window is a slice the tool cuts from it.
@@ -166,12 +171,21 @@ describe('OpenChargeMapService boundary behavior', () => {
 
   it('distinguishes exactly exhausted pools from a sentinel even when local filters empty them', async () => {
     const svc = new OpenChargeMapService(serverConfig);
-    for (const size of [500, 501]) {
-      fetchWithTimeout.mockResolvedValue(
-        jsonResponse(Array.from({ length: size }, () => ZERO_COORD_POI)),
+    for (const size of [500, 5001]) {
+      fetchWithTimeout.mockImplementation(async (url: string) =>
+        jsonResponse(
+          Array.from(
+            { length: Math.min(size, Number(new URL(url).searchParams.get('maxresults'))) },
+            () => ZERO_COORD_POI,
+          ),
+        ),
       );
       const result = await svc.searchPois({ location: near(47.6, -122.3) }, spiedCtx().ctx);
-      expect(result).toMatchObject({ fetched: 500, moreUpstream: size === 501, matches: [] });
+      expect(result).toMatchObject({
+        fetched: Math.min(size, 5000),
+        moreUpstream: size === 5001,
+        matches: [],
+      });
     }
   });
 
@@ -1267,6 +1281,17 @@ describe('OpenChargeMapService route search', () => {
     expect(sent.pathname.length + sent.search.length).toBe(8177);
 
     fetchWithTimeout.mockClear();
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonResponse(Array.from({ length: 501 }, (_, i) => routePoi(1000 - i, 47.6062, -122.3321))),
+    );
+    const expanded = await rejection(() =>
+      padded(8177).searchPois({ location: along(SEATTLE_PORTLAND_ROUTE) }, spiedCtx().ctx),
+    );
+    expect(expanded).toMatchObject({ data: { reason: 'invalid_location' } });
+    expect(expanded.message).toContain('8178-byte request');
+    expect(fetchWithTimeout).toHaveBeenCalledOnce();
+
+    fetchWithTimeout.mockClear();
     const error = await rejection(() =>
       padded(8178).searchPois({ location: along(SEATTLE_PORTLAND_ROUTE) }, spiedCtx().ctx),
     );
@@ -1298,9 +1323,11 @@ describe('OpenChargeMapService route search', () => {
   });
 
   it('reports an upstream remainder and no reach for a route pool', async () => {
-    fetchWithTimeout.mockResolvedValue(
+    fetchWithTimeout.mockImplementation(async (url: string) =>
       jsonResponse(
-        Array.from({ length: 501 }, (_, i) => routePoi(10_000 - i, 47.6062, -122.3321 - i * 1e-4)),
+        Array.from({ length: Number(new URL(url).searchParams.get('maxresults')) }, (_, i) =>
+          routePoi(10_000 - i, 47.6062, -122.3321 - i * 1e-5),
+        ),
       ),
     );
     const result = await new OpenChargeMapService(serverConfig).searchPois(
@@ -1308,9 +1335,14 @@ describe('OpenChargeMapService route search', () => {
       spiedCtx().ctx,
     );
 
-    expect(result).toMatchObject({ fetched: 500, moreUpstream: true });
+    expect(result).toMatchObject({ fetched: 5000, moreUpstream: true });
     expect(result).not.toHaveProperty('reach');
-    expect(result.matches).toHaveLength(500);
+    expect(result.matches).toHaveLength(5000);
+    expect(
+      fetchWithTimeout.mock.calls.map(([url]) =>
+        new URL(String(url)).searchParams.get('maxresults'),
+      ),
+    ).toEqual(['501', '5001']);
   });
 
   it('caches one pool per route and corridor', async () => {

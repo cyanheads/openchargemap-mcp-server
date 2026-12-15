@@ -7,12 +7,14 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { stationErrors } from '@/mcp-server/station-errors.js';
 import { ATTRIBUTION, buildReliabilityNote } from '@/services/openchargemap/attribution.js';
 import { getOpenChargeMapService } from '@/services/openchargemap/openchargemap-service.js';
 import { applyPageLimit, pageLimitSchema } from './_page-limit.js';
 import { CommentSchema, renderComment, renderOperationalText } from './_station-schema.js';
+
+const MAX_COMMENTS = 1000;
 
 export const getStationComments = tool('openchargemap_get_station_comments', {
   title: 'openchargemap-mcp-server: get station comments',
@@ -22,11 +24,14 @@ export const getStationComments = tool('openchargemap_get_station_comments', {
   inputAliases: { stationid: 'id', ocmid: 'id' },
 
   input: z.object({
-    id: z.number().int().positive().describe('Numeric OCM station ID.'),
-    maxresults: pageLimitSchema(100)
+    id: z
+      .int32()
+      .positive()
+      .describe('Numeric OCM station ID from openchargemap_find_stations stations[].id.'),
+    maxresults: pageLimitSchema(MAX_COMMENTS)
       .default(25)
       .describe(
-        'Maximum comments to return, newest first. Max 100; larger values are clamped to 100.',
+        `Maximum comments to return, newest first. Larger values are clamped to ${MAX_COMMENTS}.`,
       ),
     offset: z
       .number()
@@ -111,34 +116,16 @@ export const getStationComments = tool('openchargemap_get_station_comments', {
       ),
   },
 
-  errors: [
-    {
-      reason: 'not_found',
-      code: JsonRpcErrorCode.NotFound,
-      when: 'OCM returned an empty result for the given numeric ID (HTTP 200 with []) — no such station.',
-      recovery:
-        'Verify the numeric OCM ID. Find a valid station first with openchargemap_find_stations.',
-    },
-    {
-      reason: 'upstream_unavailable',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      retryable: true,
-      when: 'OCM returned a non-2xx response, timed out, or returned unusable data such as a different station.',
-      recovery: 'Retry after a short delay. If it persists, OCM may be rate-limiting or down.',
-      thrownBy: 'service',
-    },
-    {
-      reason: 'auth_failed',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'OCM returned HTTP 401 or 403 — the API key is missing or invalid.',
-      recovery:
-        'Set a valid OPENCHARGEMAP_API_KEY (free signup at openchargemap.org). This is a server configuration issue, not an input error.',
-      thrownBy: 'service',
-    },
-  ],
+  errors: stationErrors,
 
   async handler(input, ctx) {
-    const limit = applyPageLimit(input.maxresults, 100, 'get_station_comments', 'maxresults', ctx);
+    const limit = applyPageLimit(
+      input.maxresults,
+      MAX_COMMENTS,
+      'get_station_comments',
+      'maxresults',
+      ctx,
+    );
     input = { ...input, maxresults: limit.value };
     const notices: string[] = limit.notice ? [limit.notice] : [];
     const station = await getOpenChargeMapService().getPoi(

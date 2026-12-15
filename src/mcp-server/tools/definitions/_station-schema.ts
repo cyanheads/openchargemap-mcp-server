@@ -29,7 +29,7 @@ export const AddressSchema = z
       .string()
       .optional()
       .describe(
-        'Free-text access notes. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
+        'Free-text access notes. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.',
       ),
   })
   .describe('Structured station address and coordinates.');
@@ -136,7 +136,7 @@ export const StationSchema = z
       .number()
       .optional()
       .describe(
-        'Distance from the search point: the center of a radius search or of a bounding box. Absent along a route, which reports routeDistance and offRouteDistance instead.',
+        'Distance from the center of a radius search or bounding box. Absent for country-only searches and along a route, which reports routeDistance and offRouteDistance instead.',
       ),
     routeDistance: z
       .number()
@@ -164,6 +164,10 @@ export const StationSchema = z
       .number()
       .optional()
       .describe('OCM operator ID — resolve names via openchargemap_lookup_reference.'),
+    operatorReference: z
+      .string()
+      .optional()
+      .describe('Operator’s own reference for the site or a single piece of equipment.'),
     usageType: z
       .string()
       .optional()
@@ -180,7 +184,7 @@ export const StationSchema = z
       .string()
       .optional()
       .describe(
-        'Free-text cost (e.g. "£0.30/kWh"). Absence means unknown, not free. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
+        'Free-text cost (e.g. "£0.30/kWh"). Absence means unknown, not free. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.',
       ),
     isPayAtLocation: z
       .boolean()
@@ -220,6 +224,12 @@ export const StationSchema = z
       .describe(
         'Whether the registry marks the status operational. Absent when the operational state is unknown. A true value can still mask a broken charger — corroborate with comments and dateLastVerified.',
       ),
+    datePlanned: z
+      .string()
+      .optional()
+      .describe(
+        'Planned commissioning timestamp (ISO 8601). A past date does not confirm opening.',
+      ),
     dateLastVerified: z
       .string()
       .nullable()
@@ -238,6 +248,10 @@ export const StationSchema = z
       .string()
       .optional()
       .describe('Source that provided the listing (e.g. "afdc.energy.gov").'),
+    dataProviderReference: z
+      .string()
+      .optional()
+      .describe('Data provider’s own record key within its source dataset.'),
     dataProviderId: z
       .number()
       .optional()
@@ -252,6 +266,12 @@ export type Station = z.infer<typeof StationSchema>;
 
 /** Optional per-page summaries belong only on search rows. */
 export const SearchStationSchema = StationSchema.extend({
+  chargePointBasis: z
+    .enum(['reported', 'estimated', 'unknown'])
+    .optional()
+    .describe(
+      'With minchargepoints, whether capacity was reported, estimated from known connector quantities, or unknown and retained without verification.',
+    ),
   commentCount: z
     .number()
     .int()
@@ -289,7 +309,7 @@ export const DetailStationSchema = StationSchema.extend({
     .string()
     .optional()
     .describe(
-      'Free-text operator notes about the station. Absent when none on record. For private individuals, [contact withheld] replaces detected phone numbers and email addresses.',
+      'Free-text operator notes about the station. Absent when none on record. For private individuals, [contact withheld] replaces detected phone numbers, email addresses and messaging links.',
     ),
   contactPhone: z
     .string()
@@ -442,6 +462,8 @@ export function renderStationBlock(
   const opUsage: string[] = [];
   const operator = titledId(s.operator, s.operatorId);
   if (operator) opUsage.push(`Operator: ${operator}`);
+  if (s.operatorReference)
+    opUsage.push(`Operator reference: ${escapeMarkdownInline(s.operatorReference)}`);
   const usage = titledId(s.usageType, s.usageTypeId);
   if (usage) opUsage.push(`Usage: ${usage}`);
   const accessFlags = [
@@ -454,8 +476,11 @@ export function renderStationBlock(
   if (s.usageCost) lines.push(`Usage cost: ${escapeMarkdownInline(s.usageCost)}`);
 
   if (s.numberOfPoints != null) lines.push(`Charge points: ${s.numberOfPoints}`);
+  if (s.chargePointBasis) lines.push(`Charge point basis: ${s.chargePointBasis}`);
   const provider = titledId(s.dataProvider, s.dataProviderId);
   if (provider) lines.push(`Data provider: ${provider}`);
+  if (s.dataProviderReference)
+    lines.push(`Data provider reference: ${escapeMarkdownInline(s.dataProviderReference)}`);
   if (providerTerms === 'inline') {
     lines.push(renderProviderLicense(s));
     const openLicense = renderFlag(s.isOpenDataLicensed, 'open data licensed');
@@ -522,7 +547,10 @@ function renderStatusLine(s: Station): string {
     : 'never verified';
   const recency = renderFlag(s.isRecentlyVerified, 'recently verified');
   const recencyText = recency ? ` (${recency})` : '';
-  return `Status: ${escapeMarkdownInline(s.status ?? 'Unknown')}${id} — ${renderOperationalText(s.statusTypeId, s.isOperational)} · ${verified}${recencyText}`;
+  const planned = s.datePlanned
+    ? ` · planned commissioning ${escapeMarkdownInline(s.datePlanned)}`
+    : '';
+  return `Status: ${escapeMarkdownInline(s.status ?? 'Unknown')}${id} — ${renderOperationalText(s.statusTypeId, s.isOperational)}${planned} · ${verified}${recencyText}`;
 }
 
 /**
@@ -553,9 +581,10 @@ export function renderOperationalText(
 export function renderComment(c: Comment): string {
   const date = c.dateCreated ? `[${escapeMarkdownInline(c.dateCreated)}] ` : '';
   const user = escapeMarkdownInline(c.user ?? 'anonymous');
-  const checkin = c.checkinStatus
-    ? `${c.checkinStatus}${c.checkinStatusId != null ? ` #${c.checkinStatusId}` : ''}`
-    : undefined;
+  const checkin =
+    c.checkinStatusId === undefined
+      ? c.checkinStatus
+      : `${c.checkinStatus ?? 'check-in'} #${c.checkinStatusId}`;
   const meta = [
     c.commentType,
     c.rating != null ? `★${c.rating}` : undefined,

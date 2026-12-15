@@ -23,8 +23,10 @@ const config = {
   referenceRefresh: false,
 };
 const upstream = vi.fn<() => Promise<Response>>();
-const phrase = 'Gate 2. Call +1 (202) 555-0142 or host@example.org.';
-const masked = 'Gate 2. Call [contact withheld] or [contact withheld].';
+const phrase =
+  'Gate 2. Call +1 (202) 555-0142 or host@example.org. Try wa.me/host or 06221 / 123456. https://example.org,wa.me/handle;//t.me/host';
+const masked =
+  'Gate 2. Call [contact withheld] or [contact withheld]. Try [contact withheld] or [contact withheld]. https://example.org,[contact withheld];[contact withheld]';
 const poi = {
   ID: 123,
   AddressInfo: { Latitude: 47, Longitude: -122, AccessComments: phrase },
@@ -41,6 +43,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -67,8 +70,8 @@ it('masks private contacts before caching the search pool, both details and reso
     const page = findStations.output.parse(await findStations.handler(input, ctx));
     expect(page.stations).toMatchObject([fields]);
     const pageText = contentText({ content: findStations.format!(page) });
-    expect(pageText.match(/contact withheld/g)).toHaveLength(4);
-    expect(pageText).not.toMatch(/host@example|555-0142/);
+    expect(pageText.match(/contact withheld/g)).toHaveLength(12);
+    expect(pageText).not.toMatch(/host@example|555-0142|wa\.me|06221/);
     for (const includeComments of [false, true]) {
       const args = getStation.input.parse({ id: 123, includeComments });
       const record = getStation.output.parse(await getStation.handler(args, ctx));
@@ -77,14 +80,15 @@ it('masks private contacts before caching the search pool, both details and reso
         includeComments ? [{ comment: 'Thank you!' }] : undefined,
       );
       const text = contentText({ content: getStation.format!(record) });
-      expect(text.match(/contact withheld/g)).toHaveLength(6);
-      expect(text).not.toMatch(/host@example|555-0142/);
+      expect(text.match(/contact withheld/g)).toHaveLength(18);
+      expect(text).not.toMatch(/host@example|555-0142|wa\.me|06221/);
     }
     expect(upstream).toHaveBeenCalledTimes(3);
   }
-  expect(JSON.stringify(writes.mock.calls)).not.toMatch(/host@example|555-0142/);
+  expect(JSON.stringify(writes.mock.calls)).not.toMatch(/host@example|555-0142|wa\.me|06221/);
   for (const [key] of reads.mock.calls) {
     expect(key).not.toMatch(/^ocm-(search-v3-|poi-[a-f0-9]{32}$)/);
+    expect(key).not.toMatch(/^ocm-(search-v4-|poi-v2-)/);
   }
   const resourceCtx = createMockContext({
     uri: new URL('openchargemap://station/123'),
@@ -177,6 +181,73 @@ it('keeps masking per station across cached search pages', async () => {
   expect((await page(1)).stations).toMatchObject([{ id: 123, usageCost: masked }]);
   expect((await page(2)).stations).toEqual([]);
   expect(upstream).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { bad: null },
+  { bad: [] },
+  { bad: { Connections: [null] } },
+  { bad: { UserComments: [{}, 1] } },
+  { bad: { MediaItems: [null] } },
+  { bad: { Connections: [[], {}] } },
+  { bad: { MediaItems: {} } },
+  { bad: { UserComments: 'invalid' } },
+])('retries the entire malformed search without caching a partial result (%#)', async ({ bad }) => {
+  vi.useFakeTimers();
+  upstream.mockImplementation(async () => Response.json([poi, bad]));
+  const ctx = createMockContext({ errors: findStations.errors });
+  const writes = vi.spyOn(ctx.state, 'set');
+  const search = () =>
+    findStations.handler(findStations.input.parse({ latitude: 47, longitude: -122 }), ctx);
+  const rejection = expect(search()).rejects.toMatchObject({
+    code: JsonRpcErrorCode.ServiceUnavailable,
+    data: { reason: 'upstream_unavailable', retryable: true },
+  });
+  await Promise.all([rejection, vi.runAllTimersAsync()]);
+  expect(writes).not.toHaveBeenCalled();
+  expect(upstream).toHaveBeenCalledTimes(4);
+  upstream.mockResolvedValueOnce(Response.json([poi]));
+  await expect(search()).resolves.toMatchObject({ stations: [{ id: 123 }] });
+});
+
+it('caches only the successful retry after an unreadable station', async () => {
+  vi.useFakeTimers();
+  upstream
+    .mockResolvedValueOnce(Response.json([{ ...poi, Connections: [null] }]))
+    .mockResolvedValueOnce(Response.json([poi]));
+  const ctx = createMockContext();
+  const read = () => getOpenChargeMapService().getPoi(123, { includeComments: true }, ctx);
+  const [record] = await Promise.all([read(), vi.runAllTimersAsync()]);
+  expect(record).toMatchObject({ id: 123, comments: [{ comment: 'Thank you!' }] });
+  await expect(read()).resolves.toMatchObject({ id: 123 });
+  expect(upstream).toHaveBeenCalledTimes(2);
+});
+
+it('reports malformed station lists consistently in tools and the resource', async () => {
+  vi.useFakeTimers();
+  upstream.mockImplementation(async () => Response.json([{ ...poi, UserComments: [null] }]));
+  const results = Promise.all([
+    runToolContract(getStation, { id: 123, includeComments: true }),
+    runToolContract(getStationComments, { id: 123 }),
+    runToolContract(findStations, { latitude: 47, longitude: -122 }),
+  ]);
+  const ctx = createMockContext({ errors: stationResource.errors });
+  const rejection = expect(stationResource.handler({ id: '123' }, ctx)).rejects.toMatchObject({
+    data: { reason: 'upstream_unavailable', retryable: true },
+  });
+  await Promise.all([rejection, vi.runAllTimersAsync()]);
+  for (const result of await results) {
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'upstream_unavailable',
+          retryable: true,
+          recovery: { hint: expect.any(String) },
+        },
+      },
+    });
+    expect(contentText(result)).toContain('upstream_unavailable');
+  }
 });
 
 it('keeps absent private notes absent', async () => {

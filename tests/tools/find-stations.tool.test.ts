@@ -681,7 +681,13 @@ describe('openchargemap_find_stations', () => {
     fetchWithTimeout.mockImplementation((url: string) => {
       const cap = Number(new URL(String(url)).searchParams.get('maxresults'));
       return Promise.resolve(
-        jsonResponse(Array.from({ length: cap }, (_, index) => ({ ...poi, ID: 900_000 + index }))),
+        jsonResponse(
+          Array.from({ length: cap }, (_, index) => ({
+            ...poi,
+            ID: 900_000 + index,
+            AddressInfo: { ...poi.AddressInfo, Distance: index / 1000 },
+          })),
+        ),
       );
     });
   }
@@ -764,7 +770,7 @@ describe('openchargemap_find_stations', () => {
   it('applies minchargepoints across the whole candidate page, not just the caller window', async () => {
     fetchWithTimeout.mockImplementation((url: string) => {
       const cap = Number(new URL(String(url)).searchParams.get('maxresults'));
-      const page = Array.from({ length: cap }, (_, index) =>
+      const page = Array.from({ length: Math.min(500, cap) }, (_, index) =>
         // Every fourth record clears the threshold; the rest sit at FULL_POI's count of 2.
         index % 4 === 0
           ? { ...FULL_POI, ID: 1000 + index, NumberOfPoints: 20 }
@@ -794,7 +800,7 @@ describe('openchargemap_find_stations', () => {
   it('drops 0,0 sentinel records everywhere in the candidate page, including past the window', async () => {
     fetchWithTimeout.mockImplementation((url: string) => {
       const cap = Number(new URL(String(url)).searchParams.get('maxresults'));
-      const page = Array.from({ length: cap }, (_, index) =>
+      const page = Array.from({ length: Math.min(500, cap) }, (_, index) =>
         index % 2 === 0
           ? { ...ZERO_COORD_POI, ID: 500_000 + index }
           : { ...FULL_POI, ID: 500_000 + index },
@@ -940,11 +946,17 @@ describe('openchargemap_find_stations', () => {
   });
 
   // https://github.com/cyanheads/openchargemap-mcp-server/issues/5
-  it('shares one upstream fetch across every window of the fixed candidate pool', async () => {
+  it('shares one upstream fetch per pool and expands on an exact fit', async () => {
     fetchWithTimeout.mockImplementation((url: string) => {
       const cap = Number(new URL(String(url)).searchParams.get('maxresults'));
       return Promise.resolve(
-        jsonResponse(Array.from({ length: cap }, (_, index) => ({ ...FULL_POI, ID: index + 1 }))),
+        jsonResponse(
+          Array.from({ length: cap }, (_, index) => ({
+            ...FULL_POI,
+            ID: index + 1,
+            AddressInfo: { ...FULL_POI.AddressInfo, Distance: index / 1000 },
+          })),
+        ),
       );
     });
     const c = ctx();
@@ -956,13 +968,16 @@ describe('openchargemap_find_stations', () => {
 
     await page(0);
     await page(10);
-    // Both windows use the same fixed candidate pool.
+    // Both windows use the same shallow pool.
     expect(fetchWithTimeout).toHaveBeenCalledOnce();
 
     await page(20);
-    await page(490);
     expect(fetchWithTimeout).toHaveBeenCalledOnce();
     expect(getEnrichment(c).totalCount).toBe(500);
+    await page(490);
+    await page(500);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(getEnrichment(c).totalCount).toBe(2000);
   });
 
   // --- honesty of the truncation notice: what it may claim depends on the candidate page ---
@@ -1276,7 +1291,9 @@ describe('openchargemap_find_stations pool order and reach', () => {
   });
 
   it('adds the box reach clause when no retrieved station falls inside the box', async () => {
-    fetchWithTimeout.mockResolvedValue(jsonResponse(ladder(501, 47.9)));
+    fetchWithTimeout.mockImplementation(async (url: string) =>
+      jsonResponse(ladder(Number(new URL(url).searchParams.get('maxresults')), 47.9)),
+    );
     const c = ctx();
     const result = await findStations.handler(
       findStations.input.parse({ boundingbox: SEATTLE_BOX }),
@@ -1286,7 +1303,7 @@ describe('openchargemap_find_stations pool order and reach', () => {
     expect(result.stations).toEqual([]);
     const notice = String(getEnrichment(c).notice);
     expect(notice).toContain('inside the box');
-    expect(notice).toContain('The retrieved stations cover the box out to 5 KM from its center');
+    expect(notice).toContain('The retrieved stations cover the box out to 50 KM from its center');
   });
 
   /**
@@ -1305,7 +1322,9 @@ describe('openchargemap_find_stations pool order and reach', () => {
   ])(
     'recovers an emptied pool from %s without advice the remainder contradicts',
     async (_label, input, relax) => {
-      fetchWithTimeout.mockResolvedValue(jsonResponse(ladder(501, 47.9)));
+      fetchWithTimeout.mockImplementation(async (url: string) =>
+        jsonResponse(ladder(Number(new URL(url).searchParams.get('maxresults')), 47.9)),
+      );
       const c = ctx();
       const result = await findStations.handler(findStations.input.parse(input), c);
 
@@ -1538,10 +1557,12 @@ describe('openchargemap_find_stations along a route', () => {
     expect(sentSearch().get('distanceunit')).toBe('KM');
   });
 
-  it('says route matches arrive newest first when a 501st record proves a remainder', async () => {
-    fetchWithTimeout.mockResolvedValue(
+  it('says route matches arrive newest first when a 5001st record proves a remainder', async () => {
+    fetchWithTimeout.mockImplementation(async (url: string) =>
       jsonResponse(
-        Array.from({ length: 501 }, (_, i) => routePoi(10_000 - i, 47.6062, -122.3321 - i * 1e-4)),
+        Array.from({ length: Number(new URL(url).searchParams.get('maxresults')) }, (_, i) =>
+          routePoi(10_000 - i, 47.6062, -122.3321 - i * 1e-4),
+        ),
       ),
     );
     const c = ctx();
@@ -1558,8 +1579,12 @@ describe('openchargemap_find_stations along a route', () => {
   });
 
   it('names the corridor when no retrieved station lies within it', async () => {
-    fetchWithTimeout.mockResolvedValue(
-      jsonResponse(Array.from({ length: 501 }, (_, i) => routePoi(10_000 - i, 47.7, -122.3))),
+    fetchWithTimeout.mockImplementation(async (url: string) =>
+      jsonResponse(
+        Array.from({ length: Number(new URL(url).searchParams.get('maxresults')) }, (_, i) =>
+          routePoi(10_000 - i, 47.7, -122.3),
+        ),
+      ),
     );
     const c = ctx();
     const result = await findStations.handler(findStations.input.parse(seattlePortland), c);

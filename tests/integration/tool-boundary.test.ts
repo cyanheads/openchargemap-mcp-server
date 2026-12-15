@@ -70,6 +70,73 @@ describe('station identifiers', () => {
   // Aliases and malformed requests reach the wire before the canonical input schema applies.
   const runWireInput = runToolContract<AnyToolDefinition>;
 
+  it('rejects overflow before fetching through every station identifier', async () => {
+    for (const tool of [getStation, getStationComments]) {
+      for (const key of ['id', 'ocmid', 'stationid']) {
+        const result = await runWireInput(tool, { [key]: 2147483648 });
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_arguments' } },
+        });
+        expect(contentText(result)).toContain('2147483647');
+      }
+      expect(z.toJSONSchema(tool.input).properties?.id).toHaveProperty('maximum', 2147483647);
+    }
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+
+  it('rejects an overflowing scalar or list member without applying a partial filter', async () => {
+    for (const field of [
+      'connectiontypeid',
+      'operatorid',
+      'dataproviderid',
+      'usagetypeid',
+      'levelid',
+      'statustypeid',
+    ]) {
+      const area = { latitude: 47, longitude: -122 };
+      for (const value of [2147483647, [1, 2147483647]]) {
+        expect(findStations.input.safeParse({ ...area, [field]: value }).success).toBe(true);
+      }
+      for (const value of [2147483648, [1, 2147483648]]) {
+        const result = await runWireInput(findStations, { ...area, [field]: value });
+        const path = Array.isArray(value) ? `${field}.1` : field;
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'invalid_arguments',
+              recovery: { hint: expect.stringContaining(path) },
+            },
+          },
+        });
+        expect(contentText(result)).toContain(path);
+      }
+    }
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+
+  it('guides callers from reference candidates to filters and from stations to details', () => {
+    for (const tool of [findStations, lookupReference]) {
+      expect(tool.description).toContain('only the IDs');
+      expect(tool.description).toContain('[32, 33]');
+    }
+    for (const tool of [getStation, getStationComments]) {
+      expect(tool.input.shape.id.description).toContain('openchargemap_find_stations');
+      expect(tool.input.shape.id.description).toContain('stations[].id');
+    }
+  });
+
+  it('forwards the largest Int32 station ID and preserves a genuine miss', async () => {
+    fetchWithTimeout.mockImplementation(() => Promise.resolve(jsonResponse([])));
+    for (const tool of [getStation, getStationComments]) {
+      const result = await runWireInput(tool, { id: 2147483647 });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'not_found' } },
+      });
+      expect(contentText(result)).toContain('not_found');
+      expect(fetchWithTimeout.mock.calls.at(-1)?.[0]).toContain('chargepointid=2147483647');
+    }
+  });
+
   it('advertises only id and keeps detail and comment page options independent', async () => {
     expect(Object.keys(z.toJSONSchema(getStation.input).properties!)).toEqual([
       'id',
@@ -158,6 +225,38 @@ describe('station identifiers', () => {
 });
 
 describe('tool integration at the OCM boundary', () => {
+  it('keeps the country filter and bundled provenance after an empty refresh', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonResponse({
+        ConnectionTypes: [],
+        Operators: [],
+        UsageTypes: [],
+        StatusTypes: [],
+        CurrentTypes: [],
+        ChargerTypes: [],
+        Countries: [],
+      }),
+    );
+    await initReferenceDataService({ ...serverConfig, referenceRefresh: true });
+    fetchWithTimeout.mockResolvedValueOnce(jsonResponse([]));
+    const result = await runToolContract(findStations, {
+      latitude: 52.52,
+      longitude: 13.405,
+      countrycode: 'DE',
+    });
+    expect(fetchWithTimeout.mock.calls.at(-1)?.[0]).toContain('countrycode=DE');
+    expect(result.structuredContent).toMatchObject({
+      searchSummary: expect.stringContaining('country=DE'),
+    });
+    expect(contentText(result)).toContain('country=DE');
+    const country = await runToolContract(lookupReference, { category: 'countries', query: 'DE' });
+    expect(country.structuredContent).toMatchObject({
+      source: 'bundled',
+      matches: expect.arrayContaining([expect.objectContaining({ isoCode: 'DE' })]),
+    });
+    expect(contentText(country)).toContain('Reference data: bundled');
+  });
+
   it('validates the clamp switch at startup without boolean truthiness coercion', () => {
     vi.stubEnv('OPENCHARGEMAP_API_KEY', 'test-key');
     vi.stubEnv('OPENCHARGEMAP_CLAMP_LIMITS', 'not-a-boolean');
@@ -168,7 +267,7 @@ describe('tool integration at the OCM boundary', () => {
   it('rejects oversize values with the compatibility switch off and invalid sizes in both modes', async () => {
     for (const mode of ['true', 'false']) {
       vi.stubEnv('OPENCHARGEMAP_CLAMP_LIMITS', mode);
-      for (const size of [0, -1, 1.5, ...(mode === 'false' ? [201] : [])]) {
+      for (const size of [0, -1, 1.5, ...(mode === 'false' ? [2001] : [])]) {
         for (const result of [
           await runToolContract(findStations, { latitude: 47, longitude: -122, maxresults: size }),
           await runToolContract(getStationComments, { id: 145452, maxresults: size }),
@@ -191,11 +290,11 @@ describe('tool integration at the OCM boundary', () => {
     vi.stubEnv('OPENCHARGEMAP_CLAMP_LIMITS', 'false');
     for (const [result, cap] of [
       [
-        await runToolContract(findStations, { latitude: 47, longitude: -122, maxresults: 201 }),
-        200,
+        await runToolContract(findStations, { latitude: 47, longitude: -122, maxresults: 801 }),
+        800,
       ],
-      [await runToolContract(getStationComments, { id: 145452, maxresults: 101 }), 100],
-      [await runToolContract(lookupReference, { category: 'countries', limit: 101 }), 100],
+      [await runToolContract(getStationComments, { id: 145452, maxresults: 1001 }), 1000],
+      [await runToolContract(lookupReference, { category: 'countries', limit: 2001 }), 2000],
     ] as const) {
       const text = JSON.stringify([result.content, result.structuredContent]);
       expect(text).toContain(`Must be at most ${cap}.`);
@@ -207,7 +306,7 @@ describe('tool integration at the OCM boundary', () => {
     const context = createMockContext({ errors: findStations.errors });
     const log = vi.spyOn(context.log, 'notice');
     await findStations.handler(
-      findStations.input.parse({ latitude: 47, longitude: -122, maxresults: 201 }),
+      findStations.input.parse({ latitude: 47, longitude: -122, maxresults: 801 }),
       context,
     );
     expect(log).toHaveBeenCalledTimes(1);
@@ -215,6 +314,37 @@ describe('tool integration at the OCM boundary', () => {
       tool: 'find_stations',
       parameter: 'maxresults',
     });
+  });
+
+  it('counts and logs each comment and reference clamp once, including the applied cap', async () => {
+    const comments = createMockContext({ errors: getStationComments.errors });
+    const reference = createMockContext({ errors: lookupReference.errors });
+    const commentLog = vi.spyOn(comments.log, 'notice');
+    const referenceLog = vi.spyOn(reference.log, 'notice');
+    await getStationComments.handler(
+      getStationComments.input.parse({ id: 145452, maxresults: 1001 }),
+      comments,
+    );
+    lookupReference.handler(
+      lookupReference.input.parse({ category: 'countries', limit: 2001 }),
+      reference,
+    );
+    expect(commentLog).toHaveBeenCalledExactlyOnceWith('OCM page size clamped', {
+      tool: 'get_station_comments',
+      parameter: 'maxresults',
+      requested: 1001,
+      applied: 1000,
+    });
+    expect(referenceLog).toHaveBeenCalledExactlyOnceWith('OCM page size clamped', {
+      tool: 'lookup_reference',
+      parameter: 'limit',
+      requested: 2001,
+      applied: 2000,
+    });
+    expect(clampCount.mock.calls).toEqual([
+      [1, { tool: 'get_station_comments', parameter: 'maxresults' }],
+      [1, { tool: 'lookup_reference', parameter: 'limit' }],
+    ]);
   });
 
   it('advertises open page-size upper bounds and per-filter integer minima', () => {
@@ -240,23 +370,68 @@ describe('tool integration at the OCM boundary', () => {
       const minimum = ['operatorid', 'dataproviderid', 'levelid'].includes(field) ? 1 : 0;
       expect(search.properties?.[field]).toMatchObject({
         anyOf: [
-          { type: 'integer', minimum },
-          { type: 'array', minItems: 1, items: { type: 'integer', minimum } },
+          { type: 'integer', minimum, maximum: 2147483647 },
+          { type: 'array', minItems: 1, items: { type: 'integer', minimum, maximum: 2147483647 } },
         ],
       });
     }
   });
 
-  it.each([500, 501])(
+  it('returns the entire bundled operator list in a single page', async () => {
+    const result = await runToolContract(lookupReference, { category: 'operators', limit: 2000 });
+    const { matches } = lookupReference.output.parse(result.structuredContent);
+    expect(matches.length).toBeGreaterThan(100);
+    expect(result.structuredContent).toHaveProperty('totalCount', matches.length);
+    expect(result.structuredContent).not.toHaveProperty('truncated');
+    expect(JSON.stringify(result.content)).toContain(`- ${matches.at(-1)?.id} —`);
+  });
+
+  it('counts faults across all check-ins on full, sparse and exhausted pages', async () => {
+    const UserComments = Array.from({ length: 1001 }, (_, i) =>
+      i === 1000 ? { CommentType: { ID: 1000, Title: 'Fault Report' } } : {},
+    );
+    fetchWithTimeout.mockImplementation(async () =>
+      jsonResponse([{ ...FULL_POI_DETAIL, UserComments }]),
+    );
+    for (const [offset, count] of [
+      [0, 1000],
+      [1000, 1],
+      [1001, 0],
+    ] as const) {
+      const result = await runToolContract(getStationComments, {
+        id: 145452,
+        maxresults: 1000,
+        offset,
+      });
+      expect(getStationComments.output.parse(result.structuredContent).comments).toHaveLength(
+        count,
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalComments: 1001,
+        totalCount: 1001,
+        reliabilityNote: expect.stringContaining('1 of 1001 comment(s) on record report a fault'),
+      });
+      expect(JSON.stringify(result.content)).toContain(
+        '1 of 1001 comment(s) on record report a fault',
+      );
+      if (offset === 0) expect(result.structuredContent).toHaveProperty('nextOffset', 1000);
+      else expect(result.structuredContent).not.toHaveProperty('truncated');
+    }
+  });
+
+  it.each([500, 5001])(
     'reports sentinel-confirmed remainder honestly after local filtering (%s raw rows)',
     async (size) => {
-      fetchWithTimeout.mockResolvedValue(
+      fetchWithTimeout.mockImplementation(async (url: string) =>
         jsonResponse(
-          Array.from({ length: size }, (_, index) => ({
-            ...FULL_POI,
-            ID: index,
-            NumberOfPoints: 1,
-          })),
+          Array.from(
+            { length: Math.min(size, Number(new URL(url).searchParams.get('maxresults'))) },
+            (_, index) => ({
+              ...FULL_POI,
+              ID: index,
+              NumberOfPoints: 1,
+            }),
+          ),
         ),
       );
       const result = await runToolContract(findStations, {
@@ -264,16 +439,16 @@ describe('tool integration at the OCM boundary', () => {
         longitude: -122,
         minchargepoints: 20,
         countrycode: 'zz',
-        maxresults: 201,
+        maxresults: 801,
       });
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({ stations: [], totalCount: 0 });
       const text = JSON.stringify(result.content);
-      for (const token of ['ZZ', '201', '200']) expect(text).toContain(token);
+      for (const token of ['ZZ', '801', '800']) expect(text).toContain(token);
       // https://github.com/cyanheads/openchargemap-mcp-server/issues/35
       // Every pool row sits 0.1445 km out, so a pool cut short by the sentinel reached 0.14 km.
       const reach = 'The retrieved stations reach 0.14 of the 25 KM radius.';
-      if (size === 501) {
+      if (size === 5001) {
         expect(result.structuredContent).toMatchObject({
           truncated: true,
           notice: expect.stringContaining('No station this search retrieved met the filters'),
@@ -297,34 +472,40 @@ describe('tool integration at the OCM boundary', () => {
       longitude: -122,
       offset: 2,
       countrycode: 'ZZ',
-      maxresults: 201,
+      maxresults: 801,
     });
     expect(result.structuredContent).toMatchObject({ stations: [], totalCount: 1 });
-    for (const token of ['ZZ', '201', '200', 'past the end']) {
+    for (const token of ['ZZ', '801', '800', 'past the end']) {
       expect(JSON.stringify(result.content)).toContain(token);
       expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(token));
     }
   });
 
   it('caps available result pages and keeps clamp notices alongside continuation', async () => {
-    fetchWithTimeout.mockResolvedValue(
-      jsonResponse(Array.from({ length: 501 }, (_, index) => ({ ...FULL_POI, ID: index + 1 }))),
+    fetchWithTimeout.mockImplementation(async (url: string) =>
+      jsonResponse(
+        Array.from({ length: Number(new URL(url).searchParams.get('maxresults')) }, (_, index) => ({
+          ...FULL_POI,
+          ID: index + 1,
+          AddressInfo: { ...FULL_POI.AddressInfo, Distance: index / 1000 },
+        })),
+      ),
     );
     const result = await runToolContract(findStations, {
       latitude: 47,
       longitude: -122,
-      maxresults: 201,
+      maxresults: 801,
       countrycode: 'zz',
     });
     expect(result.structuredContent).toMatchObject({
       stations: expect.any(Array),
-      totalCount: 500,
-      shown: 200,
-      cap: 200,
-      nextOffset: 200,
+      totalCount: 2000,
+      shown: 800,
+      cap: 800,
+      nextOffset: 800,
     });
-    expect(findStations.output.parse(result.structuredContent).stations).toHaveLength(200);
-    for (const token of ['201', '200', 'ZZ', 'offset 200']) {
+    expect(findStations.output.parse(result.structuredContent).stations).toHaveLength(800);
+    for (const token of ['801', '800', 'ZZ', 'offset 800']) {
       expect(JSON.stringify(result.content)).toContain(token);
       expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(token));
     }
@@ -363,7 +544,7 @@ describe('tool integration at the OCM boundary', () => {
       latitude: -40,
       longitude: -140,
       countrycode: 'zz',
-      maxresults: 201,
+      maxresults: 801,
     });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
@@ -372,7 +553,7 @@ describe('tool integration at the OCM boundary', () => {
       searchSummary: expect.stringContaining('countrycode=ZZ (unrecognized, not applied)'),
     });
     const text = JSON.stringify(result.content);
-    for (const token of ['201', '200', 'ZZ', 'without a country restriction', 'Widen'])
+    for (const token of ['801', '800', 'ZZ', 'without a country restriction', 'Widen'])
       expect(text).toContain(token);
     expect(
       new URL(String(fetchWithTimeout.mock.calls[0]![0])).searchParams.has('countrycode'),
@@ -432,12 +613,20 @@ describe('tool integration at the OCM boundary', () => {
   });
 
   it('clamps comment and reference pages while preserving their ordinary outputs', async () => {
-    const comments = await runToolContract(getStationComments, { id: 145452, maxresults: 101 });
-    const reference = await runToolContract(lookupReference, { category: 'countries', limit: 101 });
-    for (const result of [comments, reference]) {
+    const comments = await runToolContract(getStationComments, { id: 145452, maxresults: 1001 });
+    const reference = await runToolContract(lookupReference, {
+      category: 'countries',
+      limit: 2001,
+    });
+    for (const [result, cap] of [
+      [comments, 1000],
+      [reference, 2000],
+    ] as const) {
       expect(result.isError).not.toBe(true);
-      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining('101') });
-      expect(JSON.stringify(result.content)).toContain('100');
+      for (const token of [String(cap), String(cap + 1)]) {
+        expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(token));
+        expect(JSON.stringify(result.content)).toContain(token);
+      }
     }
   });
 

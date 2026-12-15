@@ -32,6 +32,7 @@ import { isPlaceholderCoordinate } from './attribution.js';
 import { type CommentSummary, commentSummary } from './comment-summary.js';
 import { maskPrivateContacts } from './mask-private-contacts.js';
 import { corridorBuffer, encodePolyline, routeGeometry } from './route-geometry.js';
+import { matchesEquipment } from './search-filters.js';
 import { boxCircle, boxContains } from './search-geometry.js';
 import type {
   DistanceUnit,
@@ -52,12 +53,9 @@ import type {
 /** Result-cache TTL in seconds — station status drifts over minutes, not seconds. */
 const CACHE_TTL_SECONDS = 600;
 
-/**
- * The deepest candidate pool `searchPois` can serve; one extra record detects an upstream remainder. Bounded
- * because OCM has no offset parameter — the whole reachable set has to come back in one response —
- * and because response time past this size grows unreliable against the 15s fetch timeout.
- */
-export const MAX_SEARCH_WINDOW = 500;
+/** Spatial searches grow only when the next page or a stable ordering needs a wider pool. */
+export const MAX_SEARCH_WINDOW = 5000;
+const POOL_SIZES = [500, 2000, MAX_SEARCH_WINDOW];
 
 /** Map the OCM integer distance-unit enum to a string. */
 function distanceUnitLabel(raw: number | null | undefined): 'KM' | 'Miles' | undefined {
@@ -76,14 +74,22 @@ const ID_FILTERS = [
   'statustypeid',
 ] as const;
 
-/**
- * True when a decoded `/v3/poi` array member is readable as a POI record. Deliberately shallow —
- * only object-ness, no field requirements: OCM omits most fields on legitimately sparse records, so
- * any stricter shape check would reject real stations. It exists to stop a `null`, string, or number
- * member from reaching normalization, where property access throws a raw `TypeError`.
- */
+/** Sparse records can omit every field, but array members must still be JSON objects. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isRecordList(value: unknown): boolean {
+  return value == null || (Array.isArray(value) && value.every(isRecord));
+}
+
 function isPoiRecord(value: unknown): value is RawPoi {
-  return typeof value === 'object' && value !== null;
+  return (
+    isRecord(value) &&
+    isRecordList(value.Connections) &&
+    isRecordList(value.UserComments) &&
+    isRecordList(value.MediaItems)
+  );
 }
 
 /**
@@ -96,29 +102,6 @@ function hasUsableCoordinates(poi: RawPoi): boolean {
   const lat = poi.AddressInfo?.Latitude;
   const lng = poi.AddressInfo?.Longitude;
   return typeof lat === 'number' && typeof lng === 'number' && !isPlaceholderCoordinate(lat, lng);
-}
-
-/**
- * Resolve a station's charge-point count: `numberOfPoints` when present, else the summed connection
- * quantities (OCM omits `numberOfPoints` on ~96% of records). Undefined when neither signal exists —
- * an unknown count, not zero.
- */
-function chargePointCount(station: NormalizedStation): number | undefined {
-  if (typeof station.numberOfPoints === 'number') return station.numberOfPoints;
-  const known = station.connections
-    .map((c) => c.quantity)
-    .filter((q): q is number => typeof q === 'number');
-  return known.length > 0 ? known.reduce((sum, q) => sum + q, 0) : undefined;
-}
-
-/**
- * Local charge-point filter honoring the `minchargepoints` contract (OCM's `minnumberofpoints` query
- * param is inert). A station with no count signal at all is unknown, not below-minimum, so it is kept.
- */
-function meetsMinChargePoints(station: NormalizedStation, min: number | undefined): boolean {
-  if (min === undefined) return true;
-  const count = chargePointCount(station);
-  return count === undefined || count >= min;
 }
 
 /**
@@ -157,14 +140,14 @@ interface ResolvedLocation {
    * segments of the circle beyond the box's edges, and the corridor Open Charge Map buffers around
    * a route is wider than the requested one.
    */
-  place: (station: NormalizedStation) => Placed | undefined;
+  place: (station: NormalizedStation, distance: number | undefined) => Placed | undefined;
   /** The location parameters Open Charge Map receives. */
   query: Record<string, string>;
 }
 
 /** Ranked by distance from the search point; a station without one sorts after every station with one. */
-function byDistance(station: NormalizedStation): Placed {
-  return { rank: [station.distance ?? Number.POSITIVE_INFINITY, 0], station };
+function byDistance(station: NormalizedStation, distance: number | undefined): Placed {
+  return { rank: [distance ?? Number.POSITIVE_INFINITY, 0], station };
 }
 
 /**
@@ -199,7 +182,7 @@ function distanceQuery(
  * A route runs as OCM's polyline search, widened to cover the requested corridor and narrowed back to
  * it ({@link resolveRoute}).
  */
-function resolveLocation(location: SearchLocation): ResolvedLocation {
+function resolveLocation(location: Exclude<SearchLocation, { mode: 'country' }>): ResolvedLocation {
   switch (location.mode) {
     case 'radius':
       return {
@@ -225,9 +208,9 @@ function resolveLocation(location: SearchLocation): ResolvedLocation {
           latitude: circle.latitude,
           longitude: circle.longitude,
         },
-        place: (station) =>
+        place: (station, distance) =>
           boxContains(box, station.address.latitude, station.address.longitude)
-            ? byDistance(station)
+            ? byDistance(station, distance)
             : undefined,
         query: distanceQuery(circle.latitude, circle.longitude, circle.farthestAngle, distanceUnit),
       };
@@ -242,8 +225,7 @@ function resolveLocation(location: SearchLocation): ResolvedLocation {
 }
 
 /**
- * A station distance as the caller reads it: rounded to hundredths, the precision the text renders, so
- * `structuredContent` carries the same value and the pool sorts on what the caller sees.
+ * Round distances for both output surfaces. Radius and box ranking retains raw precision.
  */
 function hundredths(value: number): number {
   return Math.round(value * 100) / 100;
@@ -333,9 +315,14 @@ function resolveRoute(route: RoutePoint[], distance: number, unit: DistanceUnit)
 /**
  * The longest request target (path and query) Open Charge Map accepts: its server takes a request
  * line of at most 8,192 bytes, so `GET `, ` HTTP/1.1`, and the line break leave 8,177 for the target
- * (measured: 8,177 → 200, 8,178 → 414). Only a route's polyline can grow a search that long.
+ * (measured: 8,177 → 200, 8,178 → 414). Check both polylines and batches of station IDs.
  */
 const MAX_REQUEST_TARGET_BYTES = 8177;
+
+function requestTargetBytes(url: string): number {
+  const target = new URL(url);
+  return target.pathname.length + target.search.length;
+}
 
 /** The largest `Distance` among raw records, or undefined when none carries one. */
 function farthestDistance(pool: RawPoi[]): number | undefined {
@@ -364,71 +351,187 @@ export class OpenChargeMapService {
   constructor(private readonly serverConfig: ServerConfig) {}
 
   /**
-   * Search POIs around a point, within a bounding box, or along a route, with optional filters
-   * (`verbose=false`), returning the whole candidate page the local filters left in the area's order
-   * — the caller slices its own window out of it. One fixed 500-candidate pool per search and filter
-   * set is cached in `ctx.state`, independently of page size and offset. A 501st raw record only
-   * proves an upstream remainder. A route Open Charge Map cannot search, or whose request would run
-   * past {@link MAX_REQUEST_TARGET_BYTES}, fails `invalid_location` before any request; a route
-   * search Open Charge Map does not answer within the request timeout fails at once, not retried.
+   * Cache the deepest spatial pool independently of the requested window. A page that
+   * consumes every filtered match needs a larger pool to prove whether it has a successor.
+   * Country cursors instead advance through raw IDs, even on an empty filtered page.
    */
   async searchPois(
     params: SearchPoiParams,
     ctx: Context,
     deadlineAtMs = Date.now() + OCM_DEADLINE_MS,
+    window = { offset: 0, maxresults: 25 },
   ): Promise<SearchPoiResult> {
-    const candidateCap = MAX_SEARCH_WINDOW;
-    // Earlier search and detail entries may contain unmasked household contacts.
-    const key = cacheKey('search-v4', { ...params, candidateCap });
-    const cached = await ctx.state.get<SearchPoiResult>(key);
-    if (cached) {
-      ctx.log.debug('OCM search cache hit', { key });
-      return cached;
+    const { location } = params;
+    if (location.mode === 'country') {
+      return this.countryPage(location, params, ctx, deadlineAtMs);
     }
 
-    const located = resolveLocation(params.location);
-    const url = this.buildSearchUrl(params, located.query, candidateCap + 1);
-    if (params.location.mode === 'route') {
-      const target = new URL(url);
-      const bytes = target.pathname.length + target.search.length;
-      if (bytes > MAX_REQUEST_TARGET_BYTES) {
-        throw unsearchableRoute(
-          `This route makes a ${bytes}-byte request to Open Charge Map, past the ${MAX_REQUEST_TARGET_BYTES} bytes it accepts.`,
-          'Send fewer route points: thin out densely sampled geometry, keeping the points where the route turns.',
+    const key = cacheKey('search-v5', params);
+    const end = window.offset + window.maxresults;
+    const coversPage = (result: SearchPoiResult) =>
+      !result.moreUpstream ||
+      result.candidateCap === MAX_SEARCH_WINDOW ||
+      (result.matches.length > end &&
+        (result.stableCount === undefined || end <= result.stableCount));
+    let pool = await ctx.state.get<SearchPoiResult>(key);
+    if (pool && coversPage(pool)) {
+      ctx.log.debug('OCM search cache hit', { key });
+      return pool;
+    }
+
+    const located = resolveLocation(location);
+    for (const candidateCap of POOL_SIZES) {
+      if (pool && candidateCap <= pool.candidateCap) continue;
+      if (location.mode === 'route' && candidateCap === 2000) continue;
+      const url = this.buildSearchUrl(params, located.query, candidateCap + 1);
+      if (location.mode === 'route') {
+        const bytes = requestTargetBytes(url);
+        if (bytes > MAX_REQUEST_TARGET_BYTES) {
+          throw unsearchableRoute(
+            `This route makes a ${bytes}-byte request to Open Charge Map, past the ${MAX_REQUEST_TARGET_BYTES} bytes it accepts.`,
+            'Send fewer route points: thin out densely sampled geometry, keeping the points where the route turns.',
+          );
+        }
+      }
+
+      let raw: RawPoi[];
+      try {
+        raw = await this.fetchPois(
+          url,
+          'searchPois',
+          ctx,
+          deadlineAtMs,
+          location.mode === 'route' ? routeTimedOut : undefined,
+        );
+      } catch (error) {
+        if (
+          ctx.signal.aborted ||
+          !(error instanceof McpError) ||
+          error.data?.reason !== 'upstream_unavailable' ||
+          error.data?.retryable !== true ||
+          !pool ||
+          (pool.stableCount ?? pool.matches.length) <= window.offset ||
+          Date.now() >= deadlineAtMs
+        ) {
+          throw error;
+        }
+        return { ...pool, matches: pool.matches.slice(0, pool.stableCount), expansionFailed: true };
+      }
+
+      const radius = location.mode === 'radius' ? location.distance : undefined;
+      const inRange = (poi: RawPoi) => {
+        const d = poi.AddressInfo?.Distance;
+        return radius === undefined || d == null || d <= radius;
+      };
+      const lookahead = raw[candidateCap];
+      const moreUpstream = lookahead !== undefined && inRange(lookahead);
+      const candidates = raw.slice(0, candidateCap).filter(inRange);
+      const reach = farthestDistance(candidates);
+
+      /**
+       * Routes reorder the entire newest-first set. Without a known distance boundary
+       * we also cannot prove that a larger pool leaves even the first page unchanged.
+       */
+      const boundary = lookahead?.AddressInfo?.Distance;
+      const canExpand = moreUpstream && candidateCap < MAX_SEARCH_WINDOW;
+      if (
+        canExpand &&
+        (location.mode === 'route' ||
+          boundary == null ||
+          candidates.some((poi) => poi.AddressInfo?.Distance == null))
+      )
+        continue;
+
+      const ranked = candidates
+        .filter(hasUsableCoordinates)
+        .map((poi) =>
+          located.place(this.normalizeStation(poi), poi.AddressInfo?.Distance ?? undefined),
+        )
+        .filter((placed): placed is Placed => placed !== undefined)
+        .filter(({ station }) => matchesEquipment(station, params))
+        .sort(byRankThenId);
+      // A smaller ID in the rest of a tie can displace a row, but only from the tie onward.
+      const split =
+        canExpand && boundary != null && reach !== undefined && boundary <= reach
+          ? ranked.findIndex(({ rank }) => rank[0] >= boundary)
+          : -1;
+      pool = {
+        area: located.area,
+        candidateCap,
+        fetched: Math.min(raw.length, candidateCap),
+        matches: ranked.map(({ station }) => station),
+        ...(split < 0 ? {} : { stableCount: split }),
+        moreUpstream,
+        ...(reach === undefined ? {} : { reach }),
+      };
+      // A concurrent page may have finished a promotion during this fetch. Keep the
+      // deeper result. Exhausted searches and the final depth need no extra read.
+      const concurrent = canExpand ? await ctx.state.get<SearchPoiResult>(key) : null;
+      if (concurrent && concurrent.candidateCap > candidateCap) {
+        pool = concurrent;
+      } else {
+        await ctx.state.set(key, pool, { ttl: CACHE_TTL_SECONDS });
+      }
+      if (coversPage(pool)) return pool;
+    }
+    throw new Error('Search pool sizes must include the maximum search window.');
+  }
+
+  /** Only the scanned rows advance the cursor. The lookahead belongs to the next page. */
+  private async countryPage(
+    location: Extract<SearchLocation, { mode: 'country' }>,
+    params: SearchPoiParams,
+    ctx: Context,
+    deadlineAtMs: number,
+  ): Promise<SearchPoiResult> {
+    const { countrycode, afterId, limit } = location;
+    const url = this.buildSearchUrl(
+      params,
+      { countrycode, sortby: 'id_asc', greaterthanid: String(afterId) },
+      limit + 1,
+    );
+    const raw = await this.fetchPois(url, 'searchPois', ctx, deadlineAtMs);
+    const matches: NormalizedStation[] = [];
+    let droppedCoordinates = 0;
+    let lastId = afterId;
+    for (const [index, poi] of raw.entries()) {
+      const id = poi.ID;
+      const country = poi.AddressInfo?.Country?.ISOCode;
+      if (
+        id === undefined ||
+        !Number.isInteger(id) ||
+        id <= lastId ||
+        id > 2_147_483_647 ||
+        (country != null && (typeof country !== 'string' || country.toUpperCase() !== countrycode))
+      ) {
+        throw this.malformedResponse(
+          'Open Charge Map returned an invalid country page. Expected ascending station IDs in the requested country.',
         );
       }
+      if (index === limit) break;
+      lastId = id;
+      if (!hasUsableCoordinates(poi)) {
+        droppedCoordinates++;
+        continue;
+      }
+      const station = this.normalizeStation(poi);
+      delete station.distance;
+      delete station.distanceUnit;
+      if (matchesEquipment(station, params)) matches.push(station);
     }
-    const raw = await this.fetchPois(
-      url,
-      'searchPois',
-      ctx,
-      deadlineAtMs,
-      params.location.mode === 'route' ? routeTimedOut : undefined,
-    );
-    const pool = raw.slice(0, candidateCap);
-    // Search-only response filters (getPoi keeps everything): drop unusable-coordinate POIs on the
-    // RAW address before normalization's `?? 0` erases the 0,0-vs-missing distinction, drop records
-    // outside the requested area, then honor the minchargepoints contract locally since OCM's
-    // minnumberofpoints param is inert. All run over the full candidate page, so a match ranked past
-    // the caller's window is not lost to the cap.
-    const matches = pool
-      .filter(hasUsableCoordinates)
-      .map((poi) => located.place(this.normalizeStation(poi)))
-      .filter((placed): placed is Placed => placed !== undefined)
-      .filter(({ station }) => meetsMinChargePoints(station, params.minchargepoints))
-      .sort(byRankThenId)
-      .map(({ station }) => station);
-    const reach = farthestDistance(pool);
-    const result: SearchPoiResult = {
-      area: located.area,
-      candidateCap,
-      fetched: pool.length,
+    const moreUpstream = raw.length > limit;
+    return {
+      area: {
+        mode: 'country',
+        afterId,
+        droppedCoordinates,
+        ...(moreUpstream ? { nextAfterId: lastId } : {}),
+      },
+      candidateCap: limit,
+      fetched: Math.min(raw.length, limit),
       matches,
-      moreUpstream: raw.length > candidateCap,
-      ...(reach === undefined ? {} : { reach }),
+      moreUpstream,
     };
-    await ctx.state.set(key, result, { ttl: CACHE_TTL_SECONDS });
-    return result;
   }
 
   /** Join only the sliced page. OCM may reorder or omit requested IDs and defaults to 100 results. */
@@ -443,7 +546,10 @@ export class OpenChargeMapService {
     const summaries = new Map<number, CommentSummary>();
     if (ids.size) {
       const url = this.buildDetailUrl([...ids], true);
-      const batch = await this.fetchPois(url, 'commentSummaries', ctx, deadlineAtMs);
+      const batch =
+        requestTargetBytes(url) > MAX_REQUEST_TARGET_BYTES
+          ? []
+          : await this.fetchPois(url, 'commentSummaries', ctx, deadlineAtMs);
       for (const { ID, UserComments } of batch) {
         if (ID === undefined || !ids.has(ID)) continue;
         // A duplicate record makes the station's list ambiguous.
@@ -466,7 +572,7 @@ export class OpenChargeMapService {
     options: { includeComments: boolean },
     ctx: Context,
   ): Promise<NormalizedStationDetail | null> {
-    const key = cacheKey('poi-v2', { id, includeComments: options.includeComments });
+    const key = cacheKey('poi-v3', { id, includeComments: options.includeComments });
     const cached = await ctx.state.get<NormalizedStationDetail | 'EMPTY'>(key);
     if (cached === 'EMPTY') return null;
     if (cached) {
@@ -519,7 +625,7 @@ export class OpenChargeMapService {
     if (params.countrycode) qs.set('countrycode', params.countrycode.toUpperCase());
     if (params.minpowerkw !== undefined) qs.set('minpowerkw', String(params.minpowerkw));
     // No minimum-charge-point param is sent: OCM's `minnumberofpoints` is inert (confirmed live —
-    // present or absent, the same records come back in the same order). `meetsMinChargePoints`
+    // present or absent, the same records come back in the same order). `matchesEquipment`
     // carries that contract instead.
 
     for (const key of ID_FILTERS) {
@@ -599,7 +705,8 @@ export class OpenChargeMapService {
               'Open Charge Map returned an unexpected (non-array) response.',
             );
           }
-          if (!data.every(isPoiRecord)) {
+          // Optional summaries validate each comment list independently to preserve sibling results.
+          if (!data.every(operation === 'commentSummaries' ? isRecord : isPoiRecord)) {
             throw this.malformedResponse(
               'Open Charge Map returned a station list containing an unreadable entry.',
             );
@@ -738,6 +845,7 @@ export class OpenChargeMapService {
       ...(distUnit ? { distanceUnit: distUnit } : {}),
       ...(poi.OperatorInfo?.Title ? { operator: poi.OperatorInfo.Title } : {}),
       ...(typeof poi.OperatorID === 'number' ? { operatorId: poi.OperatorID } : {}),
+      ...(poi.OperatorsReference ? { operatorReference: poi.OperatorsReference } : {}),
       ...(usage?.Title ? { usageType: usage.Title } : {}),
       // 0 is OCM's "(Unknown)" usage type — a real ID the usagetypeid filter takes, so it is kept.
       ...(typeof usage?.ID === 'number'
@@ -767,10 +875,12 @@ export class OpenChargeMapService {
         ? { isOperational: status.IsOperational }
         : {}),
       ...(poi.DateLastVerified !== undefined ? { dateLastVerified: poi.DateLastVerified } : {}),
+      ...(poi.DatePlanned ? { datePlanned: poi.DatePlanned } : {}),
       ...(typeof poi.IsRecentlyVerified === 'boolean'
         ? { isRecentlyVerified: poi.IsRecentlyVerified }
         : {}),
       ...(poi.DataProvider?.Title ? { dataProvider: poi.DataProvider.Title } : {}),
+      ...(poi.DataProvidersReference ? { dataProviderReference: poi.DataProvidersReference } : {}),
       ...(typeof poi.DataProvider?.ID === 'number'
         ? { dataProviderId: poi.DataProvider.ID }
         : typeof poi.DataProviderID === 'number'
@@ -808,7 +918,7 @@ export class OpenChargeMapService {
     };
 
     const media = (poi.MediaItems ?? [])
-      .filter((m): m is { ItemURL: string; Comment?: string | null } => Boolean(m?.ItemURL))
+      .filter((m): m is { ItemURL: string; Comment?: string | null } => Boolean(m.ItemURL))
       .map((m) => ({ url: m.ItemURL, ...(m.Comment ? { comment: m.Comment } : {}) }));
     if (media.length > 0) detail.media = media;
 
@@ -854,6 +964,8 @@ export class OpenChargeMapService {
   }
 
   private normalizeConnection(c: RawConnection): NormalizedConnection {
+    const connectionTypeId = c.ConnectionTypeID ?? c.ConnectionType?.ID;
+    const levelId = c.LevelID ?? c.Level?.ID;
     return {
       ...(typeof c.StatusType?.ID === 'number'
         ? { statusTypeId: c.StatusType.ID }
@@ -865,10 +977,10 @@ export class OpenChargeMapService {
         ? { isOperational: c.StatusType.IsOperational }
         : {}),
       ...(c.Comments?.trim() ? { notes: c.Comments.trim() } : {}),
-      ...(typeof c.ConnectionTypeID === 'number' ? { connectionTypeId: c.ConnectionTypeID } : {}),
+      ...(typeof connectionTypeId === 'number' ? { connectionTypeId } : {}),
       ...(c.ConnectionType?.Title ? { connectionType: c.ConnectionType.Title } : {}),
       ...(c.Level?.Title ? { level: c.Level.Title } : {}),
-      ...(typeof c.LevelID === 'number' ? { levelId: c.LevelID } : {}),
+      ...(typeof levelId === 'number' ? { levelId } : {}),
       ...(c.PowerKW !== undefined ? { powerKW: c.PowerKW } : {}),
       ...(c.CurrentType?.Title ? { currentType: c.CurrentType.Title } : {}),
       ...(c.Amps !== undefined ? { amps: c.Amps } : {}),

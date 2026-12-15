@@ -30,7 +30,7 @@ await createApp({
   resources: [stationResource],
   skills: fileURLToPath(new URL('../skills/', import.meta.url)),
   instructions:
-    'Global EV charging station search over Open Charge Map. Coordinate-native — geocode place names with the openstreetmap server first, then pass coordinates here. Resolve connector/network names to filter IDs with openchargemap_lookup_reference. Registry status is operator-reported and can be stale — corroborate with dateLastVerified and openchargemap_get_station_comments. Station data is © Open Charge Map contributors and the providers named on each station (openchargemap.org). License terms vary by provider; preserve attribution and consult each station provider’s license terms.',
+    'Global EV charging station search over Open Charge Map. For nearby stations, geocode place names with the openstreetmap server first, then pass coordinates here. For a whole country, use its ISO alpha-2 countrycode alone and follow nextAfterId, even on empty pages. Resolve connector and network names with openchargemap_lookup_reference and select the IDs you need. Registry status is operator-reported and can be stale. Corroborate it with dateLastVerified and openchargemap_get_station_comments. Station data is © Open Charge Map contributors and the providers named on each station (openchargemap.org). License terms vary by provider. Preserve attribution and consult each station provider’s license terms.',
   async setup() {
     const serverConfig = getServerConfig();
     await initReferenceDataService(serverConfig);

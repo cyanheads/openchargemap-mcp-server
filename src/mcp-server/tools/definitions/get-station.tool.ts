@@ -5,8 +5,8 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownImage, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { stationErrors } from '@/mcp-server/station-errors.js';
 import { ATTRIBUTION, buildReliabilityNote } from '@/services/openchargemap/attribution.js';
 import { getOpenChargeMapService } from '@/services/openchargemap/openchargemap-service.js';
 import { DetailStationSchema, renderComment, renderStationBlock } from './_station-schema.js';
@@ -19,7 +19,10 @@ export const getStation = tool('openchargemap_get_station', {
   inputAliases: { stationid: 'id', ocmid: 'id' },
 
   input: z.object({
-    id: z.number().int().positive().describe('Numeric OCM station ID (e.g. 145452).'),
+    id: z
+      .int32()
+      .positive()
+      .describe('Numeric OCM station ID from openchargemap_find_stations stations[].id.'),
     includeComments: z
       .boolean()
       .default(false)
@@ -43,31 +46,7 @@ export const getStation = tool('openchargemap_get_station', {
       ),
   }),
 
-  errors: [
-    {
-      reason: 'not_found',
-      code: JsonRpcErrorCode.NotFound,
-      when: 'OCM returned an empty result for the given numeric ID (HTTP 200 with []) — no such station.',
-      recovery:
-        'Verify the numeric OCM ID. Find a valid station first with openchargemap_find_stations.',
-    },
-    {
-      reason: 'upstream_unavailable',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      retryable: true,
-      when: 'OCM returned a non-2xx response, timed out, or returned unusable data such as a different station.',
-      recovery: 'Retry after a short delay. If it persists, OCM may be rate-limiting or down.',
-      thrownBy: 'service',
-    },
-    {
-      reason: 'auth_failed',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'OCM returned HTTP 401 or 403 — the API key is missing or invalid.',
-      recovery:
-        'Set a valid OPENCHARGEMAP_API_KEY (free signup at openchargemap.org). This is a server configuration issue, not an input error.',
-      thrownBy: 'service',
-    },
-  ],
+  errors: stationErrors,
 
   async handler(input, ctx) {
     const station = await getOpenChargeMapService().getPoi(

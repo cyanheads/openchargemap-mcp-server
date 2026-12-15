@@ -93,6 +93,7 @@ export function buildReliabilityNote(input: {
 
   const months = monthsSince(input.dateLastVerified);
   const stale = months !== null && months >= STALE_MONTHS;
+  const faults = input.comments?.filter(isFaultComment).length ?? 0;
 
   // Availability comes first: OCM flags both of these statuses operational, so the flag alone
   // would read as all-clear on a station the operator has said is down or only partly working.
@@ -107,7 +108,12 @@ export function buildReliabilityNote(input: {
     );
   } else if (input.isOperational === false) {
     parts.push(`Registry status is "${input.status ?? 'non-operational'}" (not operational).`);
-  } else if (input.isOperational === undefined && input.status) {
+  } else if (
+    input.isOperational === undefined &&
+    input.status &&
+    (badCoordinates || stale || months === null || faults > 0)
+  ) {
+    // Unknown status adds context to a warning, but is not a warning on its own.
     parts.push(`Registry operational state is unknown (status "${input.status}").`);
   }
 
@@ -121,37 +127,22 @@ export function buildReliabilityNote(input: {
     parts.push('Listing has never been verified.');
   }
 
-  if (input.comments && input.comments.length > 0) {
-    const faults = input.comments.filter(isFaultComment).length;
-    if (faults > 0) {
-      const latestTimestamp = input.comments.reduce<number | undefined>((latest, comment) => {
-        const timestamp = comment.dateCreated ? Date.parse(comment.dateCreated) : Number.NaN;
-        return Number.isFinite(timestamp) && (latest === undefined || timestamp > latest)
-          ? timestamp
-          : latest;
-      }, undefined);
-      const latest =
-        latestTimestamp !== undefined
-          ? ` (latest comment ${new Date(latestTimestamp).toISOString().slice(0, 10)})`
-          : '';
-      parts.push(
-        `${faults} of ${input.comments.length} comment(s) on record report a fault or a failed visit${latest}.`,
-      );
-    }
+  if (input.comments && faults > 0) {
+    const latestTimestamp = input.comments.reduce<number | undefined>((latest, comment) => {
+      const timestamp = comment.dateCreated ? Date.parse(comment.dateCreated) : Number.NaN;
+      return Number.isFinite(timestamp) && (latest === undefined || timestamp > latest)
+        ? timestamp
+        : latest;
+    }, undefined);
+    const latest =
+      latestTimestamp !== undefined
+        ? ` (latest comment ${new Date(latestTimestamp).toISOString().slice(0, 10)})`
+        : '';
+    parts.push(
+      `${faults} of ${input.comments.length} comment(s) on record report a fault or a failed visit${latest}.`,
+    );
   }
 
-  // Only emit a note when at least one concrete caveat fired and the picture isn't all-clear.
   if (parts.length === 0) return;
-  // Suppress a lone "operational unknown" caveat when the listing is fresh and uncontested — but a
-  // bad-coordinate flag is a hard data-quality problem that must always surface.
-  if (
-    parts.length === 1 &&
-    !badCoordinates &&
-    input.isOperational === undefined &&
-    !stale &&
-    months !== null
-  ) {
-    return;
-  }
   return parts.join(' ');
 }

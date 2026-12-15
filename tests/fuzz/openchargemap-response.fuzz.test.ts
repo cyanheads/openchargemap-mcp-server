@@ -49,9 +49,9 @@ beforeEach(async () => {
 const ctx = (seed: number) =>
   createMockContext({ tenantId: `fuzz-${seed}`, errors: findStations.errors });
 
-/** A 25 KM radius search at 0,0: these cases test response parsing, not the search area. */
+/** Cover the generator's entire distance range so sparse cases reach normalization. */
 const ORIGIN_SEARCH = {
-  location: { mode: 'radius', latitude: 0, longitude: 0, distance: 25, distanceUnit: 'KM' },
+  location: { mode: 'radius', latitude: 0, longitude: 0, distance: 500, distanceUnit: 'KM' },
 } satisfies SearchPoiParams;
 
 /** The real OCM StatusTypes vocabulary, so the availability classifier sees its live inputs. */

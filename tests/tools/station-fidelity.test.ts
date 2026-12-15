@@ -11,7 +11,7 @@ import { getStationComments } from '@/mcp-server/tools/definitions/get-station-c
 import { buildReliabilityNote } from '@/services/openchargemap/attribution.js';
 import { initOpenChargeMapService } from '@/services/openchargemap/openchargemap-service.js';
 import { initReferenceDataService } from '@/services/reference-data/reference-data-service.js';
-import { FULL_POI_DETAIL, jsonResponse } from '../fixtures/ocm.js';
+import { contentText, FULL_POI_DETAIL, jsonResponse } from '../fixtures/ocm.js';
 
 const fetchWithTimeout = vi.hoisted(() => vi.fn());
 vi.mock('@cyanheads/mcp-ts-core/utils', async (actual) => ({
@@ -27,6 +27,164 @@ beforeEach(async () => {
   fetchWithTimeout.mockReset();
   await initReferenceDataService(config);
   initOpenChargeMapService(config);
+});
+
+it('keeps sparse media objects out of detail and retains zero-valued check-in IDs', async () => {
+  fetchWithTimeout.mockResolvedValue(
+    jsonResponse([
+      {
+        ID: 123,
+        Connections: null,
+        MediaItems: [{}, { ItemURL: null }, { ItemURL: 'https://example.org/a.png' }],
+        UserComments: [{ CheckinStatusTypeID: 0 }],
+      },
+    ]),
+  );
+  const result = await runToolContract(getStation, { id: 123, includeComments: true });
+  expect(result.structuredContent).toMatchObject({
+    station: {
+      connections: [],
+      media: [{ url: 'https://example.org/a.png' }],
+      comments: [{ checkinStatusId: 0 }],
+    },
+  });
+  expect(contentText(result)).toContain('https://example.org/a.png');
+});
+
+it('preserves planned commissioning and source keys without requiring expanded records', async () => {
+  const fields = {
+    datePlanned: '2025-10-29T00:00:00Z',
+    dataProviderReference: '000123',
+    operatorReference: '*A*',
+  };
+  fetchWithTimeout.mockResolvedValue(
+    jsonResponse([
+      {
+        ID: 468928,
+        AddressInfo: { Latitude: 47, Longitude: -122 },
+        DatePlanned: '2025-10-29T00:00:00Z',
+        DataProvidersReference: '000123',
+        OperatorsReference: '*A*',
+      },
+    ]),
+  );
+  const search = await runToolContract(findStations, { latitude: 47, longitude: -122 });
+  const detail = await runToolContract(getStation, { id: 468928 });
+  expect(search.structuredContent).toMatchObject({ stations: [fields] });
+  expect(detail.structuredContent).toMatchObject({ station: fields });
+  expect(detail.structuredContent).toMatchObject({
+    reliabilityNote: 'Listing has never been verified.',
+  });
+  for (const result of [search, detail]) {
+    const text = contentText(result);
+    expect(text).toContain('planned commissioning 2025-10-29T00:00:00Z');
+    expect(text).toContain('Data provider reference: 000123');
+    expect(text).toContain('Operator reference: \\*A\\*');
+    expect(text).toContain('operational state unknown');
+  }
+  const record = await stationResource.handler(
+    { id: '468928' },
+    createMockContext({ errors: stationResource.errors }),
+  );
+  expect(stationResource.output?.parse(record)).toMatchObject({ station: fields });
+});
+
+it('keeps station keys distinct when provider terms are shared and omits null fields', async () => {
+  const site = {
+    AddressInfo: { Latitude: 47, Longitude: -122 },
+    DataProvider: { ID: 2, License: 'Shared license' },
+    StatusType: { ID: 50, Title: 'Operational', IsOperational: true },
+  };
+  fetchWithTimeout.mockResolvedValue(
+    jsonResponse([
+      { ...site, ID: 1, DataProvidersReference: '0', DatePlanned: '2024-04-01T00:00:00Z' },
+      { ...site, ID: 2, DataProvidersReference: '002', DatePlanned: null },
+      { ...site, ID: 3, DataProvidersReference: null, OperatorsReference: null },
+    ]),
+  );
+  const result = await runToolContract(findStations, { latitude: 47, longitude: -122 });
+  expect(result.structuredContent).toMatchObject({
+    stations: [
+      {
+        id: 1,
+        isOperational: true,
+        datePlanned: '2024-04-01T00:00:00Z',
+        dataProviderReference: '0',
+      },
+      { id: 2, dataProviderReference: '002' },
+      { id: 3 },
+    ],
+  });
+  expect(result.structuredContent).not.toHaveProperty('stations.1.datePlanned');
+  expect(result.structuredContent).not.toHaveProperty('stations.2.dataProviderReference');
+  expect(result.structuredContent).not.toHaveProperty('stations.2.operatorReference');
+  const text = contentText(result);
+  expect(text.match(/Data provider reference: \d+/g)).toEqual([
+    'Data provider reference: 0',
+    'Data provider reference: 002',
+  ]);
+  expect(text.match(/Shared license/g)).toHaveLength(1);
+  expect(text.match(/planned commissioning/g)).toHaveLength(1);
+  expect(text).not.toContain('Operator reference:');
+});
+
+it('renders sparse check-in IDs independently of titles and verdicts', async () => {
+  fetchWithTimeout.mockResolvedValue(
+    jsonResponse([
+      {
+        ID: 102,
+        UserComments: [
+          { CheckinStatusTypeID: 10, Comment: 'A < B & C' },
+          { CheckinStatusType: { ID: 0, IsPositive: false } },
+        ],
+      },
+    ]),
+  );
+  const comments = await runToolContract(getStationComments, { id: 102 });
+  const detail = await runToolContract(getStation, { id: 102, includeComments: true });
+  const rows = [{ checkinStatusId: 10 }, { checkinStatusId: 0, checkinStatusIsPositive: false }];
+  expect(comments.structuredContent).toMatchObject({ comments: rows });
+  expect(detail.structuredContent).toMatchObject({ station: { comments: rows } });
+  for (const result of [comments, detail]) {
+    expect(contentText(result)).toContain('anonymous (check-in #10): A < B & C');
+    expect(contentText(result)).toContain('anonymous (check-in #0, good visit: no)');
+  }
+});
+
+it('keeps failed visits on fresh stations with no registry status even past the last page', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date('2026-12-02T00:00:00Z'));
+    fetchWithTimeout.mockResolvedValue(
+      jsonResponse([
+        {
+          ID: 107,
+          AddressInfo: { Latitude: 47, Longitude: -122 },
+          StatusType: null,
+          DateLastVerified: '2026-12-01T00:00:00Z',
+          UserComments: [{ CheckinStatusType: { ID: 20, IsPositive: false } }],
+        },
+      ]),
+    );
+    const detail = await runToolContract(getStation, { id: 107, includeComments: true });
+    const comments = await runToolContract(getStationComments, { id: 107, offset: 1 });
+    expect(comments.structuredContent).toMatchObject({ comments: [], totalComments: 1 });
+    const warning = '1 of 1 comment(s) on record report a fault or a failed visit.';
+    for (const result of [detail, comments]) {
+      expect(result.structuredContent).toMatchObject({ reliabilityNote: warning });
+      expect(contentText(result)).toContain(warning);
+    }
+    const resource = await stationResource.handler(
+      { id: '107' },
+      createMockContext({ errors: stationResource.errors }),
+    );
+    expect(resource.reliabilityNote).toBe(warning);
+    const without = await runToolContract(getStation, { id: 107 });
+    expect(without.structuredContent).not.toHaveProperty('reliabilityNote');
+    expect(contentText(without)).not.toContain('failed visit');
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('characterizes full-set comment counts independent of the requested page', async () => {

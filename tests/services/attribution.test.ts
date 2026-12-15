@@ -13,6 +13,23 @@ afterEach(() => {
 const freshDate = '2026-07-15T00:00:00Z';
 
 describe('buildReliabilityNote', () => {
+  it.each([
+    [30, 'not usable right now'],
+    [75, 'only some equipment here is working'],
+  ] as const)('keeps a lone availability warning for status ID %i', (statusTypeId, warning) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-08-02T00:00:00Z'));
+    expect(
+      buildReliabilityNote({
+        statusTypeId,
+        status: undefined,
+        isOperational: undefined,
+        dateLastVerified: freshDate,
+        comments: [],
+      }),
+    ).toContain(warning);
+  });
+
   it('flags explicitly non-operational stations', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-02T00:00:00Z'));

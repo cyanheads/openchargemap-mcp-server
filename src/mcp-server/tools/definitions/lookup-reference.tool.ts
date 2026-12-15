@@ -9,13 +9,14 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ATTRIBUTION } from '@/services/openchargemap/attribution.js';
 import { getReferenceDataService } from '@/services/reference-data/reference-data-service.js';
-import type { ReferenceCategory } from '@/services/reference-data/types.js';
 import { applyPageLimit, pageLimitSchema } from './_page-limit.js';
+
+const MAX_ENTRIES = 2000;
 
 export const lookupReference = tool('openchargemap_lookup_reference', {
   title: 'openchargemap-mcp-server: lookup reference',
   description:
-    'Resolve Open Charge Map reference data to the integer IDs that openchargemap_find_stations filters require. Pick a category and pass a name or code to resolve — "CCS" or "Tesla Supercharger" -> a connectiontypeid, "ChargePoint" -> an operatorid, "Public - Pay At Location" -> a usagetypeid, "France" or "FR" -> a country. A connector name can resolve to several regional variants ("CCS" matches CCS Type 2 = 33 and CCS Type 1 = 32, the North American form) — pass every returned ID to find_stations as an array, not just the first. Omit the query to browse the whole category. Large categories come back one page at a time: when a page reports truncated, repeat the call with the reported nextOffset to read the next one.',
+    'Resolve Open Charge Map reference data to the integer IDs that openchargemap_find_stations filters require. Pick a category and pass a name or code to resolve — "CCS" or "Tesla Supercharger" -> a connectiontypeid, "ChargePoint" -> an operatorid, "Public - Pay At Location" -> a usagetypeid, "France" or "FR" -> a country. Read the titles and select only the IDs that meet your requirements. For CCS, use 32 for Type 1 (North America), 33 for Type 2 (Europe) or [32, 33] if either works. Omit the query to browse the whole category. Large categories come back one page at a time: when a page reports truncated, repeat the call with the reported nextOffset to read the next one.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -37,12 +38,12 @@ export const lookupReference = tool('openchargemap_lookup_reference', {
       .regex(/\S/, 'query must contain at least one non-whitespace character')
       .optional()
       .describe(
-        'Name, title, code, or alias to resolve (e.g. "CCS", "CHAdeMO", "Tesla", "Public", "France", "FR", "UK", "DC fast"). Case-insensitive; accents, spacing, and punctuation are ignored ("J-1772", "Euro plug"). Each query word must start a word of the title or formal name, in any order — including a part of a joined word ("point" finds ChargePoint), never the middle of one ("US" does not match Australia). Known aliases cover connectors, countries, and charge levels ("UK" -> United Kingdom, "DC fast" -> level 3). Omit to browse the entire category.',
+        'Name, title, code, or alias to resolve (e.g. "CCS", "CHAdeMO", "Tesla", "Public", "France", "FR", "UK", "DC fast"). Case-insensitive; accents, spacing, and punctuation are ignored ("J-1772", "Euro plug"). Each query word must start a word of the title or formal name, in any order — including a part of a joined word ("point" finds ChargePoint), never the middle of one ("US" does not match Australia). In a multiword query, a number on its own must match a complete number, so the 2 in "Type 2" does not match 2009. Known aliases cover connectors, countries, and charge levels ("UK" -> United Kingdom, "DC fast" -> level 3). Omit to browse the entire category.',
       ),
-    limit: pageLimitSchema(100)
+    limit: pageLimitSchema(MAX_ENTRIES)
       .default(25)
       .describe(
-        'Maximum entries to return when browsing or when a query matches several. Max 100; larger values are clamped to 100.',
+        `Maximum entries to return when browsing or when a query matches several. Larger values are clamped to ${MAX_ENTRIES}.`,
       ),
     offset: z
       .number()
@@ -130,11 +131,11 @@ export const lookupReference = tool('openchargemap_lookup_reference', {
   },
 
   handler(input, ctx) {
-    const limit = applyPageLimit(input.limit, 100, 'lookup_reference', 'limit', ctx);
+    const limit = applyPageLimit(input.limit, MAX_ENTRIES, 'lookup_reference', 'limit', ctx);
     input = { ...input, limit: limit.value };
     const notices: string[] = limit.notice ? [limit.notice] : [];
     const ref = getReferenceDataService();
-    const category = input.category as ReferenceCategory;
+    const { category } = input;
     const filterParam = ref.filterParam(category);
 
     const { matches, total } =
@@ -157,7 +158,7 @@ export const lookupReference = tool('openchargemap_lookup_reference', {
     } else {
       if (total === 0)
         notices.push(
-          `No ${category} entry matched query ${JSON.stringify(input.query ?? '(browse)')}. Check spelling, try a shorter/more common term (e.g. CCS), or omit query to browse the whole category and pick the id.`,
+          `No ${category} entry matched query ${JSON.stringify(input.query ?? '(browse)')}. Check spelling, try a shorter/more common term (e.g. CCS), or omit query to browse the whole category.`,
         );
       else if (matches.length === 0)
         notices.push(
@@ -190,8 +191,10 @@ export const lookupReference = tool('openchargemap_lookup_reference', {
         `- ${m.id} — ${escapeMarkdownInline(m.title)}${extras ? ` (${escapeMarkdownInline(extras)})` : ''}`,
       );
     }
-    if (result.filterParam)
-      lines.push('', `Use these ids as find_stations \`${result.filterParam}\`.`);
+    if (result.filterParam) {
+      lines.push('', `openchargemap_find_stations filter: \`${result.filterParam}\`.`);
+      if (result.matches.length) lines.push('Select only the IDs that meet your requirements.');
+    }
     lines.push(
       '',
       `Reference data: ${result.source} (captured ${result.snapshotDate})`,
